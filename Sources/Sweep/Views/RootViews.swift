@@ -191,7 +191,8 @@ struct RootView: View {
 
 private struct Sidebar: View {
     @ObservedObject var state: AppState
-    @ObservedObject var stats: SystemStats
+    /// Not observed: only the disk summary below redraws when free space changes.
+    let stats: SystemStats
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -222,22 +223,31 @@ private struct Sidebar: View {
                 .padding(.horizontal, 10)
             }
 
-            HStack(spacing: 12) {
-                Ring(fraction: stats.disk.fraction, accent: Theme.usage(stats.disk.fraction) ?? .brand, lineWidth: 5) {
-                    Text(Fmt.percent(stats.disk.fraction)).font(.system(size: 10, weight: .bold, design: .rounded))
-                }
-                .frame(width: 42, height: 42)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Macintosh HD").font(.system(size: 12, weight: .semibold, design: .rounded))
-                    Text("\(Fmt.bytes(stats.disk.free)) free").font(.caption).foregroundStyle(.white.opacity(0.5))
-                }
-                Spacer(minLength: 0)
-            }
-            .card(padding: 10, radius: 14)
-            .padding(.horizontal, 12).padding(.bottom, 12).padding(.top, 6)
+            SidebarDisk(storage: stats.storage)
+                .padding(.horizontal, 12).padding(.bottom, 12).padding(.top, 6)
         }
         .frame(width: 236)
         .background(Color.black.opacity(0.28))
+    }
+}
+
+private struct SidebarDisk: View {
+    @ObservedObject var storage: DiskStatus
+
+    var body: some View {
+        let disk = storage.disk
+        HStack(spacing: 12) {
+            Ring(fraction: disk.fraction, accent: Theme.usage(disk.fraction) ?? .brand, lineWidth: 5) {
+                Text(Fmt.percent(disk.fraction)).font(.system(size: 10, weight: .bold, design: .rounded))
+            }
+            .frame(width: 42, height: 42)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Macintosh HD").font(.system(size: 12, weight: .semibold, design: .rounded))
+                Text("\(Fmt.bytes(disk.free)) free").font(.caption).foregroundStyle(.white.opacity(0.5))
+            }
+            Spacer(minLength: 0)
+        }
+        .card(padding: 10, radius: 14)
     }
 }
 
@@ -445,6 +455,7 @@ struct DashboardView: View {
                                   caption: stats.battery.charging ? "Charging" : stats.battery.onAC ? "On power" : "On battery", warnWhenHigh: false)
                         }
                     }
+                    StorageCard(storage: stats.storage, accent: Section.duplicates.accent)
                     row {
                         chart("Processor", loadCaption, stats.cpuHistory, maximum: 1, accent: Section.processes.accent) {
                             coreBars
@@ -493,8 +504,7 @@ struct DashboardView: View {
                 .padding(28)
             }
         }
-        .onAppear { stats.wantsTopApps = true }
-        .onDisappear { stats.wantsTopApps = false }
+        .liveStats(stats, as: .dashboard)
     }
 
     private func row<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
@@ -651,6 +661,47 @@ struct DashboardView: View {
     }
 }
 
+/// Free space as macOS reports it to apps versus what is free right now, and the local snapshots behind the difference.
+struct StorageCard: View {
+    @ObservedObject var storage: DiskStatus
+    let accent: Accent
+
+    var body: some View {
+        let disk = storage.disk
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Storage").font(.system(size: 14, weight: .semibold, design: .rounded))
+                Spacer()
+                Text("\(Fmt.bytes(disk.used)) of \(Fmt.bytes(disk.total)) used")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
+            }
+            UsageBar(fraction: disk.fraction, accent: Theme.usage(disk.fraction) ?? accent, height: 8)
+            HStack(alignment: .top, spacing: 28) {
+                Metric(label: "Available", value: Fmt.bytes(disk.free))
+                Metric(label: "Free right now", value: Fmt.bytes(disk.available))
+                Metric(label: "Purgeable", value: Fmt.bytes(disk.purgeable))
+                Metric(label: "Local snapshots", value: snapshots)
+                Spacer(minLength: 12)
+                Button("Thin Snapshots…") { AppState.shared.section = .maintenance }
+                    .buttonStyle(.glass)
+                    .help("Open Maintenance, where “Thin Time Machine Snapshots” frees purgeable space now")
+            }
+            Text("“Available” includes purgeable space: caches and local Time Machine snapshots that macOS deletes by itself when "
+                 + "space runs short. Until then they occupy the disk, so installers and some apps only see what is free right now.")
+                .font(.caption).foregroundStyle(.white.opacity(0.45)).lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .card(padding: 20)
+        .onAppear { storage.refreshSnapshots() }
+    }
+
+    private var snapshots: String {
+        if let count = storage.localSnapshots { return "\(count)" }
+        return storage.snapshotsChecked == nil ? "Counting…" : "Unknown"
+    }
+}
+
 // MARK: - Settings
 
 struct SettingsView: View {
@@ -660,6 +711,7 @@ struct SettingsView: View {
     @AppStorage(Prefs.Key.scheduleDays) private var scheduleDays = 0
     @AppStorage(Prefs.Key.junkAlertGB) private var junkAlertGB = 2
     @AppStorage(Prefs.Key.lowDiskGB) private var lowDiskGB = 0
+    @AppStorage(Prefs.Key.showMenuBar) private var showMenuBar = true
     @State private var exclusions = Prefs.exclusions
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
@@ -697,11 +749,13 @@ struct SettingsView: View {
             } header: {
                 Text("Automation")
             } footer: {
-                Text("Automation runs while Sweep is open. When it is on, closing the window leaves Sweep running in the Dock.")
+                Text("Automation runs while Sweep is open. When it is on, closing the window leaves Sweep running"
+                     + (showMenuBar ? " in the menu bar." : " in the Dock."))
             }
             .onChange(of: scheduleDays) { _, days in if days > 0 { Notifier.requestPermission() } }
             .onChange(of: lowDiskGB) { _, level in if level > 0 { Notifier.requestPermission() } }
-            SwiftUI.Section("General") {
+            SwiftUI.Section {
+                Toggle("Show in menu bar", isOn: $showMenuBar)
                 Toggle("Open Sweep at login", isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { _, enabled in
                         do {
@@ -716,6 +770,11 @@ struct SettingsView: View {
                         Button("Open Settings", action: Finder.openFullDiskAccessSettings)
                     }
                 }
+            } header: {
+                Text("General")
+            } footer: {
+                Text(showMenuBar ? "With the menu bar item on, closing the window keeps Sweep running there, out of the Dock."
+                                 : "Without the menu bar item, closing the window quits Sweep unless automation is on.")
             }
             SwiftUI.Section("Ignored locations") {
                 if exclusions.isEmpty {

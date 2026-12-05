@@ -24,8 +24,9 @@ enum Notifier {
     }
 }
 
-/// Background duties that run while Sweep is open (including when only its menu bar item is showing):
-/// scheduled junk scans, low-disk warnings and per-application resource sampling.
+/// Background duties that run once a minute while Sweep is running — with its window open, or with the window closed
+/// while the menu bar item or automation keeps the app alive: scheduled junk scans, low-disk warnings and
+/// per-application resource sampling for the History trends.
 @MainActor
 final class Scheduler {
     static let shared = Scheduler()
@@ -36,9 +37,13 @@ final class Scheduler {
     func start(state: AppState) {
         self.state = state
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        // None of these duties is time-critical; tolerance lets macOS coalesce the wake-up with other work.
+        timer.tolerance = 20
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
         // Give the app a moment to settle before the first pass.
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in self?.tick() }
     }
@@ -81,7 +86,10 @@ final class Scheduler {
     // MARK: Low disk space
 
     private func checkDiskSpace() {
-        guard let state, Prefs.lowDiskGB > 0, state.stats.disk.total > 0 else { return }
+        guard let state, Prefs.lowDiskGB > 0 else { return }
+        // Live sampling may be paused, so read the disk now rather than trust the last sample.
+        state.stats.refreshDisk()
+        guard state.stats.disk.total > 0 else { return }
         let free = state.stats.disk.free
         guard free < Int64(Prefs.lowDiskGB) * 1_000_000_000,
               Date().timeIntervalSince(Prefs.lastLowDiskAlert) > 86_400 else { return }

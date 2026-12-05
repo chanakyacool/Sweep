@@ -6,6 +6,13 @@ import SwiftUI
 
 // MARK: - Live system statistics
 
+/// System readings for the dashboard, the menu bar item and the low-disk warning.
+///
+/// Sampling is demand driven. Views that show live figures register as a `Consumer` with `acquire(_:)` and
+/// `release(_:)` (or the `.liveStats(_:as:)` modifier, which also follows window visibility). While any consumer
+/// is active Sweep samples every 2 seconds — the dashboard gets everything, the menu bar only processor and memory.
+/// With no consumer only a cheap reading (disk space, memory, battery, average processor load) runs once a minute,
+/// and `refreshDisk()` reads the disk on demand.
 @MainActor
 final class SystemStats: ObservableObject {
     struct Memory {
@@ -23,11 +30,16 @@ final class SystemStats: ObservableObject {
         var pressureName: String { pressureLevel >= 4 ? "Critical" : pressureLevel == 2 ? "Elevated" : "Normal" }
     }
 
-    struct Disk {
+    struct Disk: Equatable {
         var total: Int64 = 0
+        /// Space available for important usage: plain free space plus what macOS can purge on demand.
         var free: Int64 = 0
+        /// Space available right now, without purging anything.
+        var available: Int64 = 0
         var used: Int64 { max(0, total - free) }
         var fraction: Double { total == 0 ? 0 : Double(used) / Double(total) }
+        /// Caches, local snapshots and other data macOS removes by itself when space runs short.
+        var purgeable: Int64 { max(0, free - available) }
     }
 
     struct Battery {
@@ -49,27 +61,36 @@ final class SystemStats: ObservableObject {
         let memory: Int64
     }
 
+    /// Something on screen that shows live figures.
+    enum Consumer: Hashable {
+        /// Every reading, including GPU, per-core load, disk and network activity and the top applications.
+        case dashboard
+        /// Processor and memory only.
+        case menuBar
+    }
+
     @Published private(set) var cpu: Double = 0
-    @Published private(set) var cpuHistory: [Double] = Array(repeating: 0, count: 60)
+    @Published private(set) var cpuHistory: [Double] = SystemStats.emptyHistory
     @Published private(set) var memory = Memory()
-    @Published private(set) var memoryHistory: [Double] = Array(repeating: 0, count: 60)
+    @Published private(set) var memoryHistory: [Double] = SystemStats.emptyHistory
     @Published private(set) var disk = Disk()
     @Published private(set) var battery = Battery()
     @Published private(set) var download: Double = 0
     @Published private(set) var upload: Double = 0
-    @Published private(set) var downloadHistory: [Double] = Array(repeating: 0, count: 60)
+    @Published private(set) var downloadHistory: [Double] = SystemStats.emptyHistory
     @Published private(set) var thermal = ProcessInfo.ThermalState.nominal
     @Published private(set) var gpu: SystemProbes.GPU?
-    @Published private(set) var gpuHistory: [Double] = Array(repeating: 0, count: 60)
+    @Published private(set) var gpuHistory: [Double] = SystemStats.emptyHistory
     @Published private(set) var cores: [Double] = []
     @Published private(set) var loadAverage: [Double] = []
     @Published private(set) var diskRead: Double = 0
     @Published private(set) var diskWrite: Double = 0
-    @Published private(set) var diskHistory: [Double] = Array(repeating: 0, count: 60)
+    @Published private(set) var diskHistory: [Double] = SystemStats.emptyHistory
     @Published private(set) var localAddress: (address: String, interface: String)?
     @Published private(set) var topApps: [AppLoad] = []
-    /// Set while the dashboard is on screen; the per-application ranking is only sampled then.
-    var wantsTopApps = false { didSet { if wantsTopApps { sampleTopApps() } } }
+
+    /// Disk figures only, for views such as the sidebar that should not redraw on every processor tick.
+    let storage = DiskStatus()
 
     let bootTime: Date = {
         var value = timeval()
@@ -94,41 +115,121 @@ final class SystemStats: ObservableObject {
         return String(cString: buffer)
     }()
 
+    private static let emptyHistory = [Double](repeating: 0, count: 60)
+    private static let liveInterval: TimeInterval = 2
+    private static let idleInterval: TimeInterval = 60
+
+    private var consumers: Set<Consumer> = []
     private var timer: Timer?
+    private var lastLiveSample = Date.distantPast
     private var previousTicks: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)?
     private var previousNetwork: (rx: UInt64, tx: UInt64, at: Date)?
     private var previousCores: [(busy: UInt32, idle: UInt32)] = []
     private var previousDisk: (read: UInt64, written: UInt64, at: Date)?
     private var tick = 0
 
+    /// Whether anything on screen is showing live figures.
+    var isLive: Bool { !consumers.isEmpty }
+    private var wantsEverything: Bool { consumers.contains(.dashboard) }
+
     init() {
-        sample()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.sample() }
-        }
+        sampleIdle()
+        schedule()
     }
 
-    func refreshDisk() { disk = Self.readDisk() }
+    // MARK: Demand
 
-    private func sample() {
-        sampleCPU()
-        memory = Self.readMemory()
-        push(&memoryHistory, memory.fraction)
-        sampleNetwork()
-        sampleCores()
-        sampleDiskActivity()
-        gpu = SystemProbes.gpu()
-        push(&gpuHistory, gpu?.utilization ?? 0)
-        if wantsTopApps, tick % 3 == 0 { sampleTopApps() }
-        if tick % 5 == 0 {
+    /// Starts live sampling for a consumer. Calling it again for an active consumer does nothing.
+    func acquire(_ consumer: Consumer) {
+        guard consumers.insert(consumer).inserted else { return }
+        let resumed = consumers.count == 1
+        if resumed, Date().timeIntervalSince(lastLiveSample) > Self.liveInterval * 5 {
+            // The charts cover the last two minutes; after a pause, start them afresh rather than splice in old data.
+            cpuHistory = Self.emptyHistory
+            memoryHistory = Self.emptyHistory
+            downloadHistory = Self.emptyHistory
+            gpuHistory = Self.emptyHistory
+            diskHistory = Self.emptyHistory
+            previousNetwork = nil
+            previousDisk = nil
+            previousCores = []
+        }
+        if consumer == .dashboard {
+            sampleTopApps()
             loadAverage = SystemProbes.loadAverage()
             localAddress = SystemProbes.localAddress()
-            disk = Self.readDisk()
-            History.shared.sampleDisk(used: disk.used, total: disk.total)
-            battery = Self.readBattery()
-            thermal = ProcessInfo.processInfo.thermalState
+            storage.refreshSnapshots()
         }
+        refreshDisk()
+        sampleLive()
+        if resumed { schedule() }
+    }
+
+    /// Ends live sampling for a consumer; with none left Sweep drops back to the once-a-minute reading.
+    func release(_ consumer: Consumer) {
+        guard consumers.remove(consumer) != nil else { return }
+        if consumers.isEmpty { schedule() }
+    }
+
+    /// Reads free space now, outside the sampling schedule.
+    func refreshDisk() { updateDisk(Self.readDisk()) }
+
+    private func schedule() {
+        timer?.invalidate()
+        let live = isLive
+        let timer = Timer(timeInterval: live ? Self.liveInterval : Self.idleInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.isLive { self.sampleLive() } else { self.sampleIdle() }
+            }
+        }
+        // Tolerance lets macOS coalesce the wake-ups with other work.
+        timer.tolerance = live ? 0.4 : 15
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    // MARK: Sampling
+
+    /// The cheap reading kept up while nothing shows live figures.
+    private func sampleIdle() {
+        sampleCPU(recordHistory: false)
+        memory = Self.readMemory()
+        sampleSlowly()
+    }
+
+    private func sampleLive() {
+        lastLiveSample = Date()
+        sampleCPU(recordHistory: true)
+        memory = Self.readMemory()
+        push(&memoryHistory, memory.fraction)
+        if wantsEverything {
+            sampleNetwork()
+            sampleCores()
+            sampleDiskActivity()
+            gpu = SystemProbes.gpu()
+            push(&gpuHistory, gpu?.utilization ?? 0)
+            if tick % 3 == 0 { sampleTopApps() }
+            if tick % 5 == 0 {
+                loadAverage = SystemProbes.loadAverage()
+                localAddress = SystemProbes.localAddress()
+            }
+        }
+        if tick % 5 == 0 { sampleSlowly() }
         tick += 1
+    }
+
+    /// Readings that change slowly: free space (also logged hourly to the history), battery and thermal state.
+    private func sampleSlowly() {
+        refreshDisk()
+        History.shared.sampleDisk(used: disk.used, total: disk.total)
+        battery = Self.readBattery()
+        thermal = ProcessInfo.processInfo.thermalState
+    }
+
+    private func updateDisk(_ value: Disk) {
+        disk = value
+        storage.disk = value
     }
 
     private func push(_ history: inout [Double], _ value: Double) {
@@ -136,7 +237,7 @@ final class SystemStats: ObservableObject {
         history.append(value)
     }
 
-    private func sampleCPU() {
+    private func sampleCPU(recordHistory: Bool) {
         var info = host_cpu_load_info()
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.stride / MemoryLayout<integer_t>.stride)
         let result = withUnsafeMutablePointer(to: &info) {
@@ -152,7 +253,7 @@ final class SystemStats: ObservableObject {
             if busy + idle > 0 { cpu = busy / (busy + idle) }
         }
         previousTicks = now
-        push(&cpuHistory, cpu)
+        if recordHistory { push(&cpuHistory, cpu) }
     }
 
     private func sampleCores() {
@@ -239,9 +340,12 @@ final class SystemStats: ObservableObject {
 
     private static func readDisk() -> Disk {
         let url = URL(fileURLWithPath: "/")
-        let values = try? url.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
+        let values = try? url.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey,
+                                                       .volumeAvailableCapacityKey])
+        let available = Int64(values?.volumeAvailableCapacity ?? 0)
         return Disk(total: Int64(values?.volumeTotalCapacity ?? 0),
-                    free: values?.volumeAvailableCapacityForImportantUsage ?? 0)
+                    free: max(values?.volumeAvailableCapacityForImportantUsage ?? 0, available),
+                    available: available)
     }
 
     private static func readBattery() -> Battery {
@@ -281,6 +385,31 @@ final class SystemStats: ObservableObject {
             if let minutes = signed("TimeRemaining"), minutes > 0, minutes < 6_000 { battery.minutesRemaining = Int(minutes) }
         }
         return battery
+    }
+}
+
+/// Startup-volume space and local snapshots, published apart from the fast-changing processor figures.
+@MainActor
+final class DiskStatus: ObservableObject {
+    /// Set by `SystemStats` whenever it reads the disk.
+    @Published fileprivate(set) var disk = SystemStats.Disk()
+    /// Local Time Machine snapshots on the startup volume; nil until counted or when `tmutil` is unavailable.
+    @Published private(set) var localSnapshots: Int?
+    @Published private(set) var snapshotsChecked: Date?
+
+    private var counting = false
+
+    /// Recounts local snapshots in the background unless a recent count is still fresh.
+    func refreshSnapshots(force: Bool = false) {
+        guard !counting else { return }
+        if !force, let checked = snapshotsChecked, Date().timeIntervalSince(checked) < 600 { return }
+        counting = true
+        Task {
+            let count = await Task.detached(priority: .utility) { SystemProbes.localSnapshotCount() }.value
+            localSnapshots = count
+            snapshotsChecked = Date()
+            counting = false
+        }
     }
 }
 

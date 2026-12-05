@@ -95,6 +95,23 @@ enum SystemProbes {
         return tiers
     }()
 
+    // MARK: Local snapshots
+
+    /// Number of local Time Machine snapshots on the startup volume; nil when `tmutil` cannot be run.
+    /// Spawns a process, so call it off the main thread and cache the result.
+    static func localSnapshotCount() -> Int? {
+        let output = Shell.run("/usr/bin/tmutil", ["listlocalsnapshots", "/"], timeout: 20, mergeErrors: false)
+        return output.ok ? parseLocalSnapshots(output.text) : nil
+    }
+
+    /// Counts snapshot names in `tmutil listlocalsnapshots` output, skipping its "Snapshots for disk /:" header.
+    static func parseLocalSnapshots(_ text: String) -> Int {
+        text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.hasPrefix("com.apple.") }
+            .count
+    }
+
     // MARK: IORegistry helpers
 
     private static func forEachService(_ className: String, _ body: (io_service_t) -> Void) {
