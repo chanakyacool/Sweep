@@ -136,6 +136,7 @@ final class AppState: ObservableObject {
 
 struct RootView: View {
     @EnvironmentObject private var state: AppState
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         HStack(spacing: 0) {
@@ -147,6 +148,7 @@ struct RootView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Backdrop(accent: state.section.accent))
+        .onAppear { MainWindow.remember(openWindow) }
         .environment(\.sectionStyle, state.section.style)
         .tint(state.section.accent.start)
         .foregroundStyle(.white)

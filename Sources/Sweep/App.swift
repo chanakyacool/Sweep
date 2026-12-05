@@ -77,6 +77,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         !Prefs.showMenuBar && Prefs.scheduleDays == 0 && Prefs.lowDiskGB == 0
     }
 
+    /// Clicking the Dock icon or opening Sweep again with no window showing brings the main window back.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !flag else { return true }
+        MainActor.assumeIsolated { MainWindow.show() }
+        return false
+    }
+
     // MARK: Dock icon
 
     /// While only the menu bar item is left, Sweep leaves the Dock and the app switcher; opening a window brings it back.
@@ -123,6 +130,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .sound])
+    }
+}
+
+/// Reopens the main window from AppKit code. SwiftUI only hands out `openWindow` inside views,
+/// so the first view in the window remembers it; it stays valid after that window closes.
+@MainActor
+enum MainWindow {
+    private static var opener: OpenWindowAction?
+
+    static func remember(_ action: OpenWindowAction) { opener = action }
+
+    static func show() {
+        NSApp.setActivationPolicy(.regular)
+        if let window = NSApp.windows.first(where: { $0.identifier?.rawValue.contains("main") == true }) {
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            opener?(id: "main")
+        }
+        NSApp.activate()
     }
 }
 

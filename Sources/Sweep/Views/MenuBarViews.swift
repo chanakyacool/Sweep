@@ -124,9 +124,8 @@ struct MenuBarView: View {
 
     private func openMain() {
         dismiss()
-        NSApp.setActivationPolicy(.regular)
-        openWindow(id: "main")
-        NSApp.activate()
+        MainWindow.remember(openWindow)
+        MainWindow.show()
     }
 }
 

@@ -6,11 +6,8 @@ cd "$(dirname "$0")"
 
 APP="build/Sweep.app"
 
-# The macOS 27 SDK implements @State as a macro whose plugin ships only with full Xcode.
-# With Command Line Tools alone, build against the newest SDK that still uses the property wrapper.
-if [ -z "${SDKROOT:-}" ] && [ ! -d /Applications/Xcode.app ]; then
-  for sdk in /Library/Developer/CommandLineTools/SDKs/MacOSX26*.sdk; do [ -d "$sdk" ] && export SDKROOT="$sdk"; done
-fi
+# Picks an SDK that works with only the Command Line Tools installed.
+source scripts/toolchain.sh
 
 swift build -c release
 

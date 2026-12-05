@@ -61,20 +61,16 @@ In Settings you can schedule a recurring Smart Scan and set a low-disk warning t
 ## Development
 
 ```bash
-swift build
-.build/debug/Sweep --selftest     # runs engine checks against a throwaway directory
-swift test                        # unit tests (swift-testing; no Xcode needed)
+make build        # debug build
+make test         # unit tests (swift-testing; no Xcode needed)
+make selftest     # engine checks against a throwaway directory
+make app          # build/Sweep.app (same as ./build.sh)
+make install      # install to /Applications and launch
 ```
 
-Unit tests live in `Tests/SweepTests` and use [swift-testing](https://github.com/swiftlang/swift-testing), which ships with the Swift 6 toolchain, so they run with only the Command Line Tools installed. `SWEEP_LIVE_LEFTOVERS=1 swift test --filter liveScan` prints what App Leftovers would find on this Mac without asserting anything.
+The `make` targets and `build.sh` work with only the Command Line Tools installed. Their newest SDK (macOS 27) needs a SwiftUI macro plugin that ships only with full Xcode, so `scripts/toolchain.sh` builds against the newest macOS 26 SDK instead and points `swift test` at the swift-testing plugin. With full Xcode installed, plain `swift build` and `swift test` work too.
 
-If the Command Line Tools' newest SDK fails with `plugin for module 'SwiftUIMacros' not found` (or `'TestingMacros'`), build against the previous SDK and point the compiler at the testing plugin:
-
-```bash
-export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
-swift build
-swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
-```
+Unit tests live in `Tests/SweepTests`. `SWEEP_LIVE_LEFTOVERS=1 make test` also prints what App Leftovers would find on this Mac, without asserting anything.
 
 `--snapshot <dir>` renders every section to a PNG for reviewing the interface without clicking through it.
 
