@@ -153,7 +153,7 @@ struct CategoryCleanerView: View {
                 .foregroundStyle(isActive ? AnyShapeStyle(style.accent.gradient) : AnyShapeStyle(Color.white.opacity(0.5)))
             VStack(alignment: .leading, spacing: 1) {
                 Text(category.title).lineLimit(1)
-                Text(category.selectedCount == 0 ? "\(category.items.count) items"
+                Text(category.selectedCount == 0 ? "\(category.items.count) item\(category.items.count == 1 ? "" : "s")"
                      : "\(category.selectedCount) of \(category.items.count) selected")
                     .font(.caption).foregroundStyle(.white.opacity(0.5))
             }

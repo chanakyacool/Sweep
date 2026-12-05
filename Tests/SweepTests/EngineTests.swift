@@ -83,7 +83,7 @@ struct FileEngineTests {
 
     @Test func findsDuplicates() {
         let tree = Self.makeTree()
-        let groups = DuplicateScanner.scan(roots: [tree.root], minimum: 100_000, report: { _ in }, cancel: CancelFlag())
+        let groups = DuplicateScanner.scan(roots: [tree.root], minimum: 100_000, report: { _ in }, cancel: CancelFlag(), cache: nil)
         #expect(groups.count == 1)
         // Three identical copies; the hard link and the altered file are not duplicates.
         #expect(groups.first?.files.count == 3)

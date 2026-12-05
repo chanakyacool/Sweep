@@ -715,6 +715,11 @@ final class MaintenanceModel: ObservableObject {
             results[task.id] = Result(ok: output.ok,
                                       text: cancelled ? "Cancelled." : (output.text.isEmpty ? "Completed." : output.text),
                                       finished: Date())
+            // Thinning snapshots changes purgeable space; don't wait for the cached count to expire.
+            if task.id == "snapshots" {
+                AppState.shared.stats.storage.refreshSnapshots(force: true)
+                AppState.shared.stats.refreshDisk()
+            }
         }
     }
 }

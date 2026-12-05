@@ -476,7 +476,9 @@ enum HomeScanner {
                 guard largeOn, entry.size >= minimum, !entry.isDataless else { return .proceed }
                 let name = entry.name
                 guard !name.hasPrefix(".") else { return .proceed }
-                result.largeFiles.append(FileHit(path: entry.path, name: name, size: entry.size,
+                // An APFS clone shares its data, so removing it frees only its private blocks.
+                let size = FS.reclaimableSize(path: entry.path, fallback: entry.size)
+                result.largeFiles.append(FileHit(path: entry.path, name: name, size: size,
                                                  modified: entry.modified, kindName: FileKind.of(name).rawValue))
                 return .proceed
             case .directoryEnd:
