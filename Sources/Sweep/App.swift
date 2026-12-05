@@ -15,6 +15,12 @@ enum Main {
 struct SweepApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var state = AppState.shared
+    @AppStorage(Prefs.Key.showMenuBar) private var showMenuBar = true
+
+    /// Snapshot runs leave the menu bar alone.
+    private var menuBarInserted: Binding<Bool> {
+        Snapshot.isRunning ? .constant(false) : $showMenuBar
+    }
 
     var body: some Scene {
         Window("Sweep", id: "main") {
@@ -43,6 +49,11 @@ struct SweepApp: App {
         Settings {
             SettingsView()
         }
+
+        MenuBarExtra("Sweep", systemImage: "sparkles", isInserted: menuBarInserted) {
+            MenuBarView(state: state, junk: state.junk, stats: state.stats)
+        }
+        .menuBarExtraStyle(.window)
     }
 }
 
@@ -58,11 +69,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         if Bundle.main.bundleIdentifier != nil { UNUserNotificationCenter.current().delegate = self }
         Task { @MainActor in Scheduler.shared.start(state: AppState.shared) }
+        observeWindows()
     }
 
-    /// With scheduled scans or disk warnings on, closing the window leaves Sweep running in the Dock so they keep working.
+    /// With the menu bar item, scheduled scans or disk warnings on, closing the window leaves Sweep running.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        Prefs.scheduleDays == 0 && Prefs.lowDiskGB == 0
+        !Prefs.showMenuBar && Prefs.scheduleDays == 0 && Prefs.lowDiskGB == 0
+    }
+
+    // MARK: Dock icon
+
+    /// While only the menu bar item is left, Sweep leaves the Dock and the app switcher; opening a window brings it back.
+    private func observeWindows() {
+        let center = NotificationCenter.default
+        center.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { note in
+            let closing = note.object as? NSWindow
+            // Wait until the window has gone so it is no longer counted.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { AppDelegate.updateActivationPolicy(ignoring: closing) }
+            }
+        }
+        center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { note in
+            guard let window = note.object as? NSWindow, AppDelegate.isAppWindow(window) else { return }
+            MainActor.assumeIsolated {
+                if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+            }
+        }
+    }
+
+    /// A titled document-style window, as opposed to the menu bar popover or other panels.
+    private static func isAppWindow(_ window: NSWindow) -> Bool {
+        window.styleMask.contains(.titled) && !(window is NSPanel)
+    }
+
+    @MainActor
+    private static func updateActivationPolicy(ignoring closing: NSWindow?) {
+        guard Prefs.showMenuBar, !Snapshot.isRunning else { return }
+        let open = NSApp.windows.contains { $0 !== closing && isAppWindow($0) && ($0.isVisible || $0.isMiniaturized) }
+        if !open, NSApp.activationPolicy() == .regular { NSApp.setActivationPolicy(.accessory) }
     }
 
     /// Clicking a notification opens the section it refers to.
@@ -87,6 +131,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 /// `--snapshot <dir>` renders every section to a PNG, used to review the interface without manual clicking.
 @MainActor
 enum Snapshot {
+    nonisolated static let isRunning = CommandLine.arguments.contains("--snapshot")
+
     static func capture(into directory: String, scan: Bool) async {
         let state = AppState.shared
         try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
