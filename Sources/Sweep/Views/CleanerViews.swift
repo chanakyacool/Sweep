@@ -366,7 +366,8 @@ struct DuplicatesView: View {
                                 }
                                 Text(group.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
                                 Spacer()
-                                Text("\(group.files.count) copies · \(Fmt.bytes(group.size)) each")
+                                Text("\(group.files.count) copies · \(Fmt.bytes(group.size)) each"
+                                     + (group.sharesStorage ? " · \(Fmt.bytes(group.wasted)) reclaimable (clones share storage)" : ""))
                                     .font(.callout.monospacedDigit()).foregroundStyle(.white.opacity(0.5))
                             }
                             .padding(.horizontal, 14).padding(.vertical, 11)

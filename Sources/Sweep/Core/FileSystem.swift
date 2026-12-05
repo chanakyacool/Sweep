@@ -40,6 +40,8 @@ enum FS {
         var size: Int64 { Int64(info.st_blocks) * 512 }
         var logicalSize: Int64 { Int64(info.st_size) }
         var modified: Date { Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)) }
+        /// Modification time in whole nanoseconds since 1970: exact, so it is safe as a cache key.
+        var modifiedNanoseconds: Int64 { Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec) }
         var accessed: Date { Date(timeIntervalSince1970: TimeInterval(info.st_atimespec.tv_sec)) }
         var inode: UInt64 { UInt64(info.st_ino) }
         var hardLinks: Int { Int(info.st_nlink) }
@@ -113,6 +115,77 @@ enum FS {
         var info = stat()
         guard lstat(path, &info) == 0 else { return nil }
         return Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
+    }
+}
+
+// MARK: - APFS clones
+
+extension FS {
+    /// What APFS knows about how a file's data blocks are shared with clones (`cp -c`, Finder "Duplicate").
+    struct CloneInfo: Sendable {
+        /// Bytes that only this file owns, i.e. what deleting it frees right away.
+        let privateSize: Int64?
+        /// Identifies the data stream; pure clones of one another share it.
+        let cloneID: UInt64?
+        /// Number of files (this one included) that share all of this file's blocks, where the volume tracks it.
+        let cloneCount: Int?
+        let mayShareBlocks: Bool
+    }
+
+    // From <sys/attr.h> and <sys/stat.h>; not all are imported into Swift.
+    private static let attrCmnReturnedAttrs: attrgroup_t = 0x8000_0000
+    private static let attrCmnextPrivateSize: attrgroup_t = 0x0000_0008
+    private static let attrCmnextCloneID: attrgroup_t = 0x0000_0100
+    private static let attrCmnextExtFlags: attrgroup_t = 0x0000_0200
+    private static let attrCmnextCloneRefCount: attrgroup_t = 0x0000_1000
+    private static let fsoptNoFollow: UInt32 = 0x0000_0001
+    private static let fsoptAttrCmnExtended: UInt32 = 0x0000_0020
+    private static let efMayShareBlocks: UInt64 = 0x0000_0001
+
+    /// Clone details from `getattrlist(2)`, or nil where the volume does not report them (anything but APFS).
+    /// Costs one system call; symbolic links are not followed.
+    static func cloneInfo(_ path: String) -> CloneInfo? {
+        var request = attrlist()
+        request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        request.commonattr = attrCmnReturnedAttrs
+        // With FSOPT_ATTR_CMN_EXTENDED the fork group carries the extended common (CMNEXT) attributes.
+        request.forkattr = attrCmnextPrivateSize | attrCmnextCloneID | attrCmnextExtFlags | attrCmnextCloneRefCount
+        // u_int32_t length, attribute_set_t, then each returned attribute in bit order, packed on 4-byte boundaries.
+        var buffer = [UInt8](repeating: 0, count: 64)
+        let status = buffer.withUnsafeMutableBytes {
+            getattrlist(path, &request, $0.baseAddress, $0.count, fsoptAttrCmnExtended | fsoptNoFollow)
+        }
+        guard status == 0 else { return nil }
+        return buffer.withUnsafeBytes { raw -> CloneInfo? in
+            let returned = raw.loadUnaligned(fromByteOffset: 4 + MemoryLayout<attrgroup_t>.size * 4, as: attrgroup_t.self)
+            guard returned & attrCmnextExtFlags != 0 else { return nil }
+            var offset = 4 + MemoryLayout<attribute_set_t>.size
+            func next<T>(_ bit: attrgroup_t, _ type: T.Type) -> T? {
+                guard returned & bit != 0 else { return nil }
+                defer { offset += MemoryLayout<T>.size }
+                return raw.loadUnaligned(fromByteOffset: offset, as: T.self)
+            }
+            let privateSize = next(attrCmnextPrivateSize, Int64.self)
+            let cloneID = next(attrCmnextCloneID, UInt64.self)
+            let flags = next(attrCmnextExtFlags, UInt64.self) ?? 0
+            let refCount = next(attrCmnextCloneRefCount, UInt32.self)
+            return CloneInfo(privateSize: privateSize, cloneID: cloneID, cloneCount: refCount.map(Int.init),
+                             mayShareBlocks: flags & efMayShareBlocks != 0)
+        }
+    }
+
+    /// Bytes deleting `path` would free immediately: its allocated size minus blocks shared with
+    /// APFS clones or trapped in snapshots. Nil when the volume cannot say (non-APFS, or no access).
+    static func privateSize(_ path: String) -> Int64? {
+        cloneInfo(path)?.privateSize
+    }
+
+    /// Space that removing `path` reclaims. `fallback` (normally the `st_blocks` size the caller
+    /// already has) is returned unchanged for files that share no blocks or on volumes without clone
+    /// support, so the extra cost is one `getattrlist` per call. Hard links are the caller's concern.
+    static func reclaimableSize(path: String, fallback: Int64) -> Int64 {
+        guard let info = cloneInfo(path), info.mayShareBlocks, let privateSize = info.privateSize else { return fallback }
+        return min(privateSize, fallback)
     }
 }
 
