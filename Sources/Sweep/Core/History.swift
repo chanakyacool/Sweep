@@ -40,6 +40,22 @@ struct ScanRecord: Sendable {
     let items: Int
 }
 
+/// A cached content hash, valid only while the file's path, inode, size and modification time all match.
+struct FileHashRecord: Sendable {
+    let path: String
+    let inode: UInt64
+    let size: Int64
+    /// Modification time in nanoseconds since 1970 (`FS.Entry.modifiedNanoseconds`).
+    let mtime: Int64
+    var quick: String?
+    var full: String?
+
+    /// True when both records describe the same unchanged file.
+    func matches(_ other: FileHashRecord) -> Bool {
+        path == other.path && inode == other.inode && size == other.size && mtime == other.mtime
+    }
+}
+
 struct HistoryTotals: Sendable {
     var cleanups = 0
     var items = 0
@@ -118,6 +134,17 @@ final class History: @unchecked Sendable {
             )
             """)
         execute("CREATE INDEX IF NOT EXISTS process_samples_by_time ON process_samples(at)")
+        execute("""
+            CREATE TABLE IF NOT EXISTS file_hashes (
+                path TEXT PRIMARY KEY,
+                inode INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                mtime INTEGER NOT NULL,
+                quick TEXT,
+                full TEXT,
+                seen REAL NOT NULL
+            )
+            """)
         query("SELECT MAX(at) FROM disk_samples") { row in
             let value = sqlite3_column_double(row, 0)
             if value > 0 { self.lastDiskSample = Date(timeIntervalSince1970: value) }
@@ -309,8 +336,63 @@ final class History: @unchecked Sendable {
 
     func clear() {
         queue.sync {
-            for table in ["cleanup_items", "cleanups", "scans", "disk_samples", "process_samples"] { execute("DELETE FROM \(table)") }
+            for table in ["cleanup_items", "cleanups", "scans", "disk_samples", "process_samples", "file_hashes"] { execute("DELETE FROM \(table)") }
             lastDiskSample = .distantPast
+        }
+    }
+
+    // MARK: Hash cache
+
+    /// Rows that no scan has touched for this long are dropped.
+    private static let hashCacheLifetime: TimeInterval = 90 * 86_400
+
+    /// Cached hashes for the given paths, keyed by path. Check `FileHashRecord.matches` against
+    /// the file as it is now before trusting one.
+    func cachedHashes(for paths: [String]) -> [String: FileHashRecord] {
+        guard !paths.isEmpty else { return [:] }
+        return queue.sync {
+            var found: [String: FileHashRecord] = [:]
+            guard let statement = prepare("SELECT inode, size, mtime, quick, full FROM file_hashes WHERE path = ?", []) else { return found }
+            defer { sqlite3_finalize(statement) }
+            for path in paths {
+                sqlite3_reset(statement)
+                sqlite3_bind_text(statement, 1, path, -1, Self.transient)
+                guard sqlite3_step(statement) == SQLITE_ROW else { continue }
+                found[path] = FileHashRecord(path: path,
+                                             inode: UInt64(bitPattern: sqlite3_column_int64(statement, 0)),
+                                             size: sqlite3_column_int64(statement, 1),
+                                             mtime: sqlite3_column_int64(statement, 2),
+                                             quick: sqlite3_column_text(statement, 3).map { String(cString: $0) },
+                                             full: sqlite3_column_text(statement, 4).map { String(cString: $0) })
+            }
+            return found
+        }
+    }
+
+    /// Inserts or refreshes hashes in one transaction, marking them seen now, and drops rows
+    /// that no scan has touched for 90 days.
+    func storeHashes(_ records: [FileHashRecord]) {
+        guard !records.isEmpty else { return }
+        queue.sync {
+            let now = Date().timeIntervalSince1970
+            let sql = "INSERT OR REPLACE INTO file_hashes (path, inode, size, mtime, quick, full, seen) VALUES (?, ?, ?, ?, ?, ?, ?)"
+            guard let statement = prepare(sql, []) else { return }
+            execute("BEGIN")
+            for record in records {
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+                sqlite3_bind_text(statement, 1, record.path, -1, Self.transient)
+                sqlite3_bind_int64(statement, 2, Int64(bitPattern: record.inode))
+                sqlite3_bind_int64(statement, 3, record.size)
+                sqlite3_bind_int64(statement, 4, record.mtime)
+                if let quick = record.quick { sqlite3_bind_text(statement, 5, quick, -1, Self.transient) }
+                if let full = record.full { sqlite3_bind_text(statement, 6, full, -1, Self.transient) }
+                sqlite3_bind_double(statement, 7, now)
+                sqlite3_step(statement)
+            }
+            sqlite3_finalize(statement)
+            run("DELETE FROM file_hashes WHERE seen < ?", [now - Self.hashCacheLifetime])
+            execute("COMMIT")
         }
     }
 

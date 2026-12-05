@@ -274,6 +274,7 @@ enum DiskMapper {
         var stack: [DiskNode] = []
         var smallFiles: [(count: Int, size: Int64)] = []
         var seenInodes = Set<UInt64>()
+        var seenClones = Set<UInt64>()
         var visited = 0
 
         FS.walk(root) { kind, entry in
@@ -292,7 +293,13 @@ enum DiskMapper {
             case .file:
                 guard let directory = stack.last else { return .proceed }
                 if entry.hardLinks > 1, !seenInodes.insert(entry.inode).inserted { return .proceed }
-                let size = entry.size
+                var size = entry.size
+                // APFS clones share blocks: count a clone family's data once, then only what each other member owns.
+                if size >= individualFileThreshold, let clone = FS.cloneInfo(entry.path), clone.mayShareBlocks,
+                   let privateSize = clone.privateSize {
+                    let firstOfFamily = clone.cloneID.map { seenClones.insert($0).inserted } ?? false
+                    if !firstOfFamily { size = min(size, privateSize) }
+                }
                 directory.size += size
                 if size >= individualFileThreshold {
                     let node = DiskNode(name: entry.name, isDirectory: false, size: size)
