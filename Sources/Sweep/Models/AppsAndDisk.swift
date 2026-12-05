@@ -144,10 +144,43 @@ final class UninstallerModel: ObservableObject {
             apps = list
             loading = false
             // Sizes arrive progressively so the list is usable immediately.
-            for app in list {
-                let size = await Task.detached(priority: .utility) { FS.size(of: app.path) }.value
-                if let index = apps.firstIndex(where: { $0.id == app.id }) { apps[index].size = size }
+            let paths = list.map(\.path)
+            // `measure` is nonisolated, so the walks run off the main actor; only the batched updates hop back.
+            await Self.measure(paths) { batch in await self.applySizes(batch) }
+        }
+    }
+
+    /// How many apps are measured at once; each measurement is a blocking directory walk.
+    nonisolated static let measureWidth = 6
+
+    /// Measures every path with bounded concurrency, handing results over in batches of about ten
+    /// (or every quarter second) so the main actor is not woken for each app.
+    nonisolated static func measure(_ paths: [String], width: Int = measureWidth,
+                                    deliver: @escaping @Sendable ([String: Int64]) async -> Void) async {
+        await withTaskGroup(of: (String, Int64).self) { group in
+            var pending = paths.makeIterator()
+            for _ in 0..<max(1, width) {
+                guard let path = pending.next() else { break }
+                group.addTask { (path, FS.size(of: path)) }
             }
+            var batch: [String: Int64] = [:]
+            var lastDelivery = Date()
+            for await (path, size) in group {
+                batch[path] = size
+                if let next = pending.next() { group.addTask { (next, FS.size(of: next)) } }
+                if batch.count >= 10 || Date().timeIntervalSince(lastDelivery) > 0.25 {
+                    await deliver(batch)
+                    batch = [:]
+                    lastDelivery = Date()
+                }
+            }
+            if !batch.isEmpty { await deliver(batch) }
+        }
+    }
+
+    private func applySizes(_ sizes: [String: Int64]) {
+        for index in apps.indices {
+            if let size = sizes[apps[index].path] { apps[index].size = size }
         }
     }
 

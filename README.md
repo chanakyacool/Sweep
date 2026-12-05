@@ -63,6 +63,17 @@ In Settings you can schedule a recurring Smart Scan and set a low-disk warning t
 ```bash
 swift build
 .build/debug/Sweep --selftest     # runs engine checks against a throwaway directory
+swift test                        # unit tests (swift-testing; no Xcode needed)
+```
+
+Unit tests live in `Tests/SweepTests` and use [swift-testing](https://github.com/swiftlang/swift-testing), which ships with the Swift 6 toolchain, so they run with only the Command Line Tools installed. `SWEEP_LIVE_LEFTOVERS=1 swift test --filter liveScan` prints what App Leftovers would find on this Mac without asserting anything.
+
+If the Command Line Tools' newest SDK fails with `plugin for module 'SwiftUIMacros' not found` (or `'TestingMacros'`), build against the previous SDK and point the compiler at the testing plugin:
+
+```bash
+export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+swift build
+swift test -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
 ```
 
 `--snapshot <dir>` renders every section to a PNG for reviewing the interface without clicking through it.
