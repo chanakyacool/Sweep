@@ -5,6 +5,37 @@ enum ScanState: Equatable {
     case idle, scanning, ready, cleaning
 }
 
+/// A model's progress callback and cancel flag for one scan, handed out by `beginScan()`.
+struct ScanTicket: Sendable {
+    let report: ProgressReport
+    let cancel: CancelFlag
+}
+
+/// Smart Scan's single walk of the home folder, feeding both the Developer and the Large Files model.
+@MainActor
+enum HomeScan {
+    /// Each model keeps its own state, progress and cancel flag: cancelling one stops only its share of the walk.
+    /// A model that is already busy is left alone, as its own `scanAndWait()` would be.
+    static func run(developer: CategoryModel, largeFiles: LargeFilesModel) async {
+        let dev = developer.beginScan()
+        let large = largeFiles.beginScan()
+        guard dev != nil || large != nil else { return }
+        let minimum = Prefs.largeMinBytes
+        let report: ProgressReport = { text in dev?.report(text); large?.report(text) }
+        let found = await Task.detached(priority: .userInitiated) {
+            HomeScanner.walk(developer: dev?.cancel, largeFiles: large.map { (minimum, $0.cancel) }, report: report)
+        }.value
+        // Large files are ready as soon as the walk ends; developer artifacts still need measuring.
+        if let large { largeFiles.apply(found.largeFiles, ticket: large) }
+        if let dev {
+            let categories = await Task.detached(priority: .userInitiated) {
+                DevJunkScanner.categorize(found.developer, report: dev.report, cancel: dev.cancel)
+            }.value
+            developer.apply(categories, ticket: dev)
+        }
+    }
+}
+
 /// Drives any category-based cleaner (System Junk, Privacy, Developer) from a scanner function.
 @MainActor
 final class CategoryModel: ObservableObject {
@@ -38,18 +69,30 @@ final class CategoryModel: ObservableObject {
     }
 
     func scanAndWait() async {
-        guard state != .scanning, state != .cleaning else { return }
+        guard let ticket = beginScan() else { return }
+        let scanner = self.scanner
+        let found = await Task.detached(priority: .userInitiated) { scanner(ticket.report, ticket.cancel) }.value
+        apply(found, ticket: ticket)
+    }
+
+    /// Enters the scanning state for work done elsewhere, such as Smart Scan's shared home walk.
+    /// Returns nil when a scan or cleanup is already running. Finish with `apply(_:ticket:)`.
+    func beginScan() -> ScanTicket? {
+        guard state != .scanning, state != .cleaning else { return nil }
         state = .scanning
         progress = "Preparing…"
         lastOutcome = nil
         let flag = CancelFlag()
         cancelFlag = flag
-        let scanner = self.scanner
-        let report: ProgressReport = { [weak self] text in Task { @MainActor in self?.progress = text } }
-        let found = await Task.detached(priority: .userInitiated) { scanner(report, flag) }.value
-        categories = flag.isCancelled ? [] : found
-        state = flag.isCancelled ? .idle : .ready
-        if !flag.isCancelled { History.shared.recordScan(section: name, bytes: totalSize, items: itemCount) }
+        return ScanTicket(report: { [weak self] text in Task { @MainActor in self?.progress = text } }, cancel: flag)
+    }
+
+    /// Shows the results of a scan started with `beginScan()` and records it, or clears them if it was cancelled.
+    func apply(_ found: [CleanCategory], ticket: ScanTicket) {
+        let cancelled = ticket.cancel.isCancelled
+        categories = cancelled ? [] : found
+        state = cancelled ? .idle : .ready
+        if !cancelled { History.shared.recordScan(section: name, bytes: totalSize, items: itemCount) }
     }
 
     func cancel() {

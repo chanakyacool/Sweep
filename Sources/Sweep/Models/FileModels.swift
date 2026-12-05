@@ -56,33 +56,7 @@ enum AgeFilter: String, CaseIterable, Identifiable {
 enum LargeFileScanner {
     /// Finds files of at least `minimum` bytes under the home folder, ignoring app data and packages.
     static func scan(minimum: Int64, report: ProgressReport, cancel: CancelFlag) -> [FileHit] {
-        var hits: [FileHit] = []
-        var visited = 0
-        FS.walk(FS.home) { kind, entry in
-            visited += 1
-            if visited % 2_048 == 0 {
-                if cancel.isCancelled { return .stop }
-                if kind == .directory { report(Fmt.tilde(entry.path)) }
-            }
-            switch kind {
-            case .directory:
-                guard entry.level > 0 else { return .proceed }
-                let name = entry.name
-                if name.hasPrefix(".") || FS.isPackage(name) { return .skip }
-                if entry.level == 1, name == "Library" || name == "Applications" { return .skip }
-                return Prefs.isExcluded(entry.path) ? .skip : .proceed
-            case .file:
-                guard entry.size >= minimum, !entry.isDataless else { return .proceed }
-                let name = entry.name
-                guard !name.hasPrefix(".") else { return .proceed }
-                hits.append(FileHit(path: entry.path, name: name, size: entry.size,
-                                    modified: entry.modified, kindName: FileKind.of(name).rawValue))
-                return .proceed
-            case .directoryEnd:
-                return .proceed
-            }
-        }
-        return hits.sorted { $0.size > $1.size }
+        HomeScanner.walk(developer: nil, largeFiles: (minimum, cancel), report: report).largeFiles
     }
 }
 
@@ -117,20 +91,31 @@ final class LargeFilesModel: ObservableObject {
     func scan() { Task { await scanAndWait() } }
 
     func scanAndWait() async {
-        guard state != .scanning, state != .cleaning else { return }
+        guard let ticket = beginScan() else { return }
+        let minimum = Prefs.largeMinBytes
+        let found = await Task.detached(priority: .userInitiated) {
+            LargeFileScanner.scan(minimum: minimum, report: ticket.report, cancel: ticket.cancel)
+        }.value
+        apply(found, ticket: ticket)
+    }
+
+    /// Enters the scanning state for work done elsewhere, such as Smart Scan's shared home walk.
+    /// Returns nil when a scan or removal is already running. Finish with `apply(_:ticket:)`.
+    func beginScan() -> ScanTicket? {
+        guard state != .scanning, state != .cleaning else { return nil }
         state = .scanning
         progress = "Preparing…"
         lastOutcome = nil
         selection = []
         let flag = CancelFlag()
         cancelFlag = flag
-        let minimum = Prefs.largeMinBytes
-        let report: ProgressReport = { [weak self] text in Task { @MainActor in self?.progress = text } }
-        let found = await Task.detached(priority: .userInitiated) {
-            LargeFileScanner.scan(minimum: minimum, report: report, cancel: flag)
-        }.value
-        results = flag.isCancelled ? [] : found
-        state = flag.isCancelled ? .idle : .ready
+        return ScanTicket(report: { [weak self] text in Task { @MainActor in self?.progress = text } }, cancel: flag)
+    }
+
+    /// Shows the results of a scan started with `beginScan()`, or clears them if it was cancelled.
+    func apply(_ found: [FileHit], ticket: ScanTicket) {
+        results = ticket.cancel.isCancelled ? [] : found
+        state = ticket.cancel.isCancelled ? .idle : .ready
     }
 
     func cancel() { cancelFlag.cancel() }

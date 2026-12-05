@@ -239,11 +239,50 @@ enum Prefs {
 
     static var exclusions: [String] {
         get { defaults.stringArray(forKey: Key.exclusions) ?? [] }
-        set { defaults.set(newValue, forKey: Key.exclusions) }
+        set {
+            defaults.set(newValue, forKey: Key.exclusions)
+            ExclusionCache.invalidate()
+        }
     }
 
+    /// True when `path` is an excluded folder or lies inside one. Cheap enough to call for every directory of a walk.
     static func isExcluded(_ path: String) -> Bool {
-        exclusions.contains { path == $0 || path.hasPrefix($0 + "/") }
+        let rules = ExclusionCache.rules
+        guard !rules.isEmpty else { return false }
+        return rules.contains { path == $0.path || path.hasPrefix($0.prefix) }
+    }
+
+    /// The exclusion list held in memory, reloaded after any defaults change instead of on every lookup.
+    private enum ExclusionCache {
+        struct Rule { let path: String; let prefix: String }
+
+        private static let lock = NSLock()
+        private static var cached: [Rule]?
+        private static var generation = 0
+        /// Registered on first use; defaults changes made anywhere in the process drop the cache.
+        private static let observer = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { _ in invalidate() }
+
+        static var rules: [Rule] {
+            _ = observer
+            lock.lock()
+            if let cached { lock.unlock(); return cached }
+            let seen = generation
+            lock.unlock()
+            // Read outside the lock: a defaults read never posts, but a concurrent write would and must not deadlock.
+            let loaded = (UserDefaults.standard.stringArray(forKey: Key.exclusions) ?? []).map { Rule(path: $0, prefix: $0 + "/") }
+            lock.lock()
+            if generation == seen { cached = loaded }
+            lock.unlock()
+            return loaded
+        }
+
+        static func invalidate() {
+            lock.lock()
+            cached = nil
+            generation &+= 1
+            lock.unlock()
+        }
     }
 }
 

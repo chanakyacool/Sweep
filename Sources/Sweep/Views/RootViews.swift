@@ -112,15 +112,14 @@ final class AppState: ObservableObject {
     let processes = ProcessModel()
     let maintenance = MaintenanceModel()
 
-    /// Runs the junk, developer and large-file scans concurrently.
+    /// Runs the junk scan alongside one shared home-folder walk for the developer and large-file scans.
     func smartScan() async {
         guard !smartScanning else { return }
         smartScanning = true
         startup.load()
         async let a: Void = junk.scanAndWait()
-        async let b: Void = developer.scanAndWait()
-        async let c: Void = largeFiles.scanAndWait()
-        _ = await (a, b, c)
+        async let b: Void = HomeScan.run(developer: developer, largeFiles: largeFiles)
+        _ = await (a, b)
         stats.refreshDisk()
         smartScanFinished = Date()
         smartScanning = false

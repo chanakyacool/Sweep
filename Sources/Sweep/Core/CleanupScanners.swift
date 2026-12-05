@@ -53,24 +53,50 @@ private struct CategoryBuilder {
     mutating func add(_ category: CleanCategory, _ candidates: [Candidate]) {
         guard !cancel.isCancelled else { return }
         report(category.title)
-        var result = category
         var seen = Set<String>()
-        for candidate in candidates where seen.insert(candidate.path).inserted {
-            if cancel.isCancelled { return }
-            guard FS.exists(candidate.path), !Prefs.isExcluded(candidate.path) else { continue }
+        let present = candidates.filter {
+            seen.insert($0.path).inserted && FS.exists($0.path) && !Prefs.isExcluded($0.path)
+        }
+        let cancel = self.cancel
+        let measured: [CleanItem?] = concurrentMap(present) { candidate in
+            if cancel.isCancelled { return nil }
             let size = FS.size(of: candidate.path, cancel: cancel)
-            guard size > 0 else { continue }
-            result.items.append(CleanItem(
+            guard size > 0 else { return nil }
+            return CleanItem(
                 path: candidate.path,
                 name: candidate.name ?? (candidate.path as NSString).lastPathComponent,
                 detail: candidate.detail ?? Fmt.tilde((candidate.path as NSString).deletingLastPathComponent),
                 size: size,
                 selected: candidate.selected,
-                date: FS.modified(candidate.path)))
+                date: FS.modified(candidate.path))
         }
-        result.items.sort { $0.size > $1.size }
+        if cancel.isCancelled { return }
+        var result = category
+        result.items = measured.compactMap { $0 }.sorted { $0.size > $1.size }
         if !result.items.isEmpty { categories.append(result) }
     }
+}
+
+/// Maps `items` on up to `width` threads, keeping input order. Sizing folders is I/O bound,
+/// so a handful of concurrent walks finishes well ahead of one at a time.
+func concurrentMap<T, R>(_ items: [T], width: Int = 6, _ transform: (T) -> R) -> [R] {
+    guard items.count > 1, width > 1 else { return items.map(transform) }
+    var results = [R?](repeating: nil, count: items.count)
+    let lock = NSLock()
+    var next = 0
+    results.withUnsafeMutableBufferPointer { buffer in
+        DispatchQueue.concurrentPerform(iterations: min(width, items.count)) { _ in
+            while true {
+                lock.lock()
+                let index = next
+                next += 1
+                lock.unlock()
+                guard index < items.count else { return }
+                buffer[index] = transform(items[index])   // each index is written by exactly one thread
+            }
+        }
+    }
+    return results.map { $0! }
 }
 
 private typealias Candidate = CategoryBuilder.Candidate
@@ -294,7 +320,7 @@ enum PrivacyScanner {
 // MARK: - Developer project artifacts
 
 enum DevJunkScanner {
-    private struct Rule {
+    fileprivate struct Rule {
         let category: String
         /// Returns true when `name` inside `parent` is a regenerable artifact directory.
         let matches: (_ name: String, _ parent: String) -> Bool
@@ -304,7 +330,7 @@ enum DevJunkScanner {
         files.contains { FS.exists("\(parent)/\($0)") }
     }
 
-    private static let rules: [Rule] = [
+    fileprivate static let rules: [Rule] = [
         Rule(category: "node") { name, _ in name == "node_modules" },
         Rule(category: "python") { name, parent in
             (name == ".venv" || name == "venv" || name == "env") && FS.exists("\(parent)/\(name)/pyvenv.cfg")
@@ -334,50 +360,34 @@ enum DevJunkScanner {
                       detail: "Build caches from Next.js, Nuxt, Turborepo, SvelteKit and similar tools."),
     ]
 
+    /// Top-level home folders that never hold projects.
+    fileprivate static let skippedTopLevel: Set<String> = ["Library", "Applications", "Pictures", "Music", "Movies", "Public"]
+
     static func scan(report: @escaping ProgressReport, cancel: CancelFlag) -> [CleanCategory] {
-        var found: [String: [String]] = [:]
-        let skippedTopLevel: Set<String> = ["Library", "Applications", "Pictures", "Music", "Movies", "Public"]
-        var visited = 0
+        let walk = HomeScanner.walk(developer: cancel, largeFiles: nil, report: report)
+        return categorize(walk.developer, report: report, cancel: cancel)
+    }
 
-        FS.walk(FS.home) { kind, entry in
-            guard kind == .directory, entry.level > 0 else { return .proceed }
-            visited += 1
-            if visited % 512 == 0 {
-                if cancel.isCancelled { return .stop }
-                report(Fmt.tilde(entry.path))
-            }
-            let name = entry.name
-            if entry.level == 1, skippedTopLevel.contains(name) { return .skip }
-            if entry.level > 9 || FS.isPackage(name) { return .skip }
-
-            let path = entry.path
-            let parent = (path as NSString).deletingLastPathComponent
-            if let rule = rules.first(where: { $0.matches(name, parent) }) {
-                if !Prefs.isExcluded(path) { found[rule.category, default: []].append(path) }
-                return .skip
-            }
-            // Hidden directories hold tool state rather than projects; nothing below them is of interest.
-            return name.hasPrefix(".") ? .skip : .proceed
-        }
-
+    /// Measures the artifact folders a walk found (category id to paths) and groups them into categories.
+    static func categorize(_ found: [String: [String]], report: ProgressReport, cancel: CancelFlag) -> [CleanCategory] {
         var result: [CleanCategory] = []
         for template in templates {
             guard !cancel.isCancelled, let paths = found[template.id] else { continue }
             report(template.title)
-            var category = template
-            for path in paths {
-                if cancel.isCancelled { break }
+            let items: [CleanItem?] = concurrentMap(paths) { path in
+                if cancel.isCancelled { return nil }
                 let size = FS.size(of: path, cancel: cancel)
-                guard size > 0 else { continue }
+                guard size > 0 else { return nil }
                 let project = (path as NSString).deletingLastPathComponent
                 let touched = projectLastTouched(project)
-                category.items.append(CleanItem(
+                return CleanItem(
                     path: path,
                     name: (project as NSString).lastPathComponent + "/" + (path as NSString).lastPathComponent,
                     detail: Fmt.tilde(project) + " · project last changed " + Fmt.ago(touched),
-                    size: size, selected: false, date: touched))
+                    size: size, selected: false, date: touched)
             }
-            category.items.sort { $0.size > $1.size }
+            var category = template
+            category.items = items.compactMap { $0 }.sorted { $0.size > $1.size }
             if !category.items.isEmpty { result.append(category) }
         }
         return result
@@ -390,5 +400,103 @@ enum DevJunkScanner {
             .filter { !artifacts.contains(($0 as NSString).lastPathComponent) }
             .compactMap(FS.modified)
         return dates.max() ?? FS.modified(project) ?? Date()
+    }
+}
+
+// MARK: - Shared home walk
+
+/// One pass over the home folder that applies the Developer artifact rules and the large-file rule together,
+/// so Smart Scan reads the tree once instead of twice.
+///
+/// Each rule set keeps its own pruning. Developer skips hidden folders, packages, media and app folders,
+/// anything deeper than 9 levels and the inside of artifact folders; Large Files skips hidden folders, packages,
+/// `~/Library` and `~/Applications`. Excluded folders are skipped by both. Otherwise a subtree is pruned only
+/// when every active rule set would prune it; below that point the walk remembers where Developer stopped looking.
+enum HomeScanner {
+    struct Walk: Sendable {
+        /// Artifact folders by Developer category id, in walk order.
+        var developer: [String: [String]] = [:]
+        /// Large files, biggest first.
+        var largeFiles: [FileHit] = []
+    }
+
+    /// Runs the Developer and Large Files scans over the home folder in one walk.
+    static func scan(minimumLargeFile: Int64, report: @escaping ProgressReport, cancel: CancelFlag)
+        -> (developer: [CleanCategory], largeFiles: [FileHit]) {
+        let found = walk(developer: cancel, largeFiles: (minimumLargeFile, cancel), report: report)
+        return (DevJunkScanner.categorize(found.developer, report: report, cancel: cancel), found.largeFiles)
+    }
+
+    /// Walks `root`, collecting developer artifacts while `developer` is given and not cancelled, and files of at
+    /// least `largeFiles.minimum` bytes while its flag is given and not cancelled. Stops once neither is wanted.
+    static func walk(_ root: String = FS.home, developer: CancelFlag?, largeFiles: (minimum: Int64, cancel: CancelFlag)?,
+                     report: ProgressReport) -> Walk {
+        var result = Walk()
+        var developerOn = developer.map { !$0.isCancelled } ?? false
+        var largeOn = largeFiles.map { !$0.cancel.isCancelled } ?? false
+        let minimum = largeFiles?.minimum ?? .max
+        // Level of the directory whose subtree Developer has stopped looking at, while the walk is inside it.
+        var developerPrunedAt: Int?
+        var entries = 0
+        var directories = 0
+
+        FS.walk(root) { kind, entry in
+            entries += 1
+            if entries % 1_024 == 0 {
+                developerOn = developerOn && developer?.isCancelled == false
+                largeOn = largeOn && largeFiles?.cancel.isCancelled == false
+                if !developerOn && !largeOn { return .stop }
+            }
+            switch kind {
+            case .directory:
+                let level = entry.level
+                guard level > 0 else { return .proceed }
+                if let pruned = developerPrunedAt, level <= pruned { developerPrunedAt = nil }
+                directories += 1
+                if directories % 512 == 0 { report(Fmt.tilde(entry.path)) }
+                // Neither scan reports anything inside an excluded folder.
+                let path = entry.path
+                if Prefs.isExcluded(path) { return .skip }
+                let name = entry.name
+
+                var developerSkips = true
+                if developerOn, developerPrunedAt == nil {
+                    developerSkips = developerVisit(name: name, level: level, path: path, into: &result.developer)
+                }
+                // Everything else Large Files prunes, Developer prunes too, so its verdict decides whether
+                // the subtree is walked at all.
+                let largeSkips = !largeOn || name.hasPrefix(".") || FS.isPackage(name)
+                    || (level == 1 && (name == "Library" || name == "Applications"))
+                if developerSkips {
+                    if largeSkips { return .skip }
+                    if developerPrunedAt == nil { developerPrunedAt = level }
+                }
+                return .proceed
+            case .file:
+                guard largeOn, entry.size >= minimum, !entry.isDataless else { return .proceed }
+                let name = entry.name
+                guard !name.hasPrefix(".") else { return .proceed }
+                result.largeFiles.append(FileHit(path: entry.path, name: name, size: entry.size,
+                                                 modified: entry.modified, kindName: FileKind.of(name).rawValue))
+                return .proceed
+            case .directoryEnd:
+                return .proceed
+            }
+        }
+        result.largeFiles.sort { $0.size > $1.size }
+        return result
+    }
+
+    /// Applies the Developer rules to one directory, recording a match. Returns true when Developer would not descend.
+    private static func developerVisit(name: String, level: Int, path: String, into found: inout [String: [String]]) -> Bool {
+        if level == 1, DevJunkScanner.skippedTopLevel.contains(name) { return true }
+        if level > 9 || FS.isPackage(name) { return true }
+        let parent = (path as NSString).deletingLastPathComponent
+        if let rule = DevJunkScanner.rules.first(where: { $0.matches(name, parent) }) {
+            found[rule.category, default: []].append(path)   // the walk has already ruled out excluded paths
+            return true
+        }
+        // Hidden directories hold tool state rather than projects; nothing below them is of interest.
+        return name.hasPrefix(".")
     }
 }

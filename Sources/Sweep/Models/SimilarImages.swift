@@ -36,6 +36,7 @@ enum SimilarImageScanner {
     static func scan(roots: [String], minimumFileSize: Int64 = 30_000, report: @escaping ProgressReport, cancel: CancelFlag) -> [SimilarGroup] {
         struct Candidate { let path: String; let size: Int64; let modified: Date }
         var candidates: [Candidate] = []
+        var directories = 0
         for root in roots {
             FS.walk(root) { kind, entry in
                 if cancel.isCancelled || candidates.count >= maximumImages { return .stop }
@@ -43,7 +44,8 @@ enum SimilarImageScanner {
                 case .directory:
                     guard entry.level > 0 else { return .proceed }
                     let name = entry.name
-                    if candidates.count % 64 == 0 { report("Indexing " + Fmt.tilde(entry.path)) }
+                    directories += 1
+                    if directories % 256 == 0 { report("Indexing " + Fmt.tilde(entry.path)) }
                     return name.hasPrefix(".") || FS.isPackage(name) || Prefs.isExcluded(entry.path) ? .skip : .proceed
                 case .file:
                     let name = entry.name
