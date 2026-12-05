@@ -14,6 +14,12 @@ let package = Package(
                 .linkedFramework("CoreServices"),
                 .linkedFramework("ServiceManagement"),
             ]
-        )
+        ),
+        // `swift test`: engine checks via swift-testing, which ships with the Swift 6 toolchain (no Xcode needed).
+        .testTarget(
+            name: "SweepTests",
+            dependencies: ["Sweep"],
+            path: "Tests/SweepTests"
+        ),
     ]
 )

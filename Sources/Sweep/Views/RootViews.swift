@@ -6,7 +6,7 @@ import SwiftUI
 enum Section: String, CaseIterable, Identifiable {
     case smartScan, dashboard, history
     case junk, largeFiles, duplicates, similarPhotos, developer, containers
-    case uninstaller, updater, spaceLens
+    case uninstaller, appLeftovers, updater, spaceLens
     case startup, processes, maintenance
     case privacy
 
@@ -25,6 +25,7 @@ enum Section: String, CaseIterable, Identifiable {
         case .containers: return "Containers"
         case .updater: return "Updater"
         case .uninstaller: return "Uninstaller"
+        case .appLeftovers: return "App Leftovers"
         case .spaceLens: return "Space Lens"
         case .startup: return "Startup Items"
         case .processes: return "Processes"
@@ -46,6 +47,7 @@ enum Section: String, CaseIterable, Identifiable {
         case .containers: return "shippingbox.fill"
         case .updater: return "arrow.down.circle.fill"
         case .uninstaller: return "square.grid.2x2.fill"
+        case .appLeftovers: return "archivebox.fill"
         case .spaceLens: return "square.split.2x2.fill"
         case .startup: return "bolt.fill"
         case .processes: return "waveform.path.ecg"
@@ -68,6 +70,7 @@ enum Section: String, CaseIterable, Identifiable {
         case .containers: return Accent(start: Color(hex: 0x4FC3FF), end: Color(hex: 0x2F6BFF))
         case .updater: return Accent(start: Color(hex: 0x6EE7B7), end: Color(hex: 0x22B8CF))
         case .uninstaller: return Accent(start: Color(hex: 0xFF6FA5), end: Color(hex: 0xA95CFF))
+        case .appLeftovers: return Accent(start: Color(hex: 0xC48CFF), end: Color(hex: 0x5C6CFF))
         case .spaceLens: return Accent(start: Color(hex: 0x6F8CFF), end: Color(hex: 0xB45CFF))
         case .startup: return Accent(start: Color(hex: 0xFFD25C), end: Color(hex: 0xFF8F3F))
         case .processes: return Accent(start: Color(hex: 0x4DD4FF), end: Color(hex: 0x6A6CFF))
@@ -81,7 +84,7 @@ enum Section: String, CaseIterable, Identifiable {
     static let groups: [(String, [Section])] = [
         ("Overview", [.smartScan, .dashboard, .history]),
         ("Cleanup", [.junk, .largeFiles, .duplicates, .similarPhotos, .developer, .containers]),
-        ("Applications", [.uninstaller, .updater]),
+        ("Applications", [.uninstaller, .appLeftovers, .updater]),
         ("System", [.spaceLens, .startup, .processes, .maintenance]),
         ("Protection", [.privacy]),
     ]
@@ -107,6 +110,7 @@ final class AppState: ObservableObject {
     let containers = ContainersModel()
     let updater = UpdaterModel()
     let uninstaller = UninstallerModel()
+    let appLeftovers = CategoryModel(name: "App Leftovers") { LeftoverScanner.scan(report: $0, cancel: $1) }
     let spaceLens = SpaceLensModel()
     let startup = StartupModel()
     let processes = ProcessModel()
@@ -178,6 +182,7 @@ struct RootView: View {
         case .containers: ContainersView(model: state.containers)
         case .updater: UpdaterView(model: state.updater)
         case .uninstaller: UninstallerView(model: state.uninstaller)
+        case .appLeftovers: AppLeftoversView(model: state.appLeftovers)
         case .spaceLens: SpaceLensView(model: state.spaceLens)
         case .startup: StartupView(model: state.startup)
         case .processes: ProcessesView(model: state.processes)
