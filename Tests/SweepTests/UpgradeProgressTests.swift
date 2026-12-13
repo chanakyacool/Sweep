@@ -61,4 +61,17 @@ struct UpgradeProgressTests {
         #expect(status == 0)
         #expect(Date().timeIntervalSince(start) < 10)
     }
+
+    @Test("routes lines of a combined upgrade to the package they name")
+    func router() {
+        var router = BrewLineRouter(packages: [(name: "aws-c-auth", id: "a"), (name: "awscli", id: "b"),
+                                               (name: "mongodb/brew/mongodb-community", id: "m")])
+        #expect(router.route("==> Fetching downloads for: aws-c-auth, awscli") == nil)
+        #expect(router.route("⠲ Bottle aws-c-auth (1.2.0)   ##   Downloading 50KB/ 108KB") == "a")
+        #expect(router.route("⠲ Bottle aws-c-common (1.0.7)   Downloading 1MB/ 2MB") == "a")   // a dependency stays with the last package
+        #expect(router.route("==> Pouring awscli--2.43.7_1.arm64_tahoe.bottle.tar.gz") == "b")
+        #expect(router.route("🍺  /opt/homebrew/Cellar/awscli/2.43.7_1: 14,000 files") == "b")
+        #expect(router.route("Error: aws-c-auth: something went wrong") == "a")
+        #expect(router.route("==> Upgrading mongodb-community") == "m")
+    }
 }

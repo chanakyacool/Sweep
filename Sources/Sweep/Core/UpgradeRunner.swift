@@ -89,6 +89,47 @@ struct BrewProgressParser {
     }
 }
 
+/// Works out which package a line of a combined `brew upgrade a b c` is about, so each keeps its own progress.
+///
+/// Homebrew names the package in download lines (`Bottle aws-c-auth (1.2.0)`), headings (`==> Pouring aws-c-auth--1.2.0…`),
+/// errors (`Error: aws-c-auth: …`) and the final `🍺 /opt/homebrew/Cellar/aws-c-auth/1.2.0` line. A line that names no
+/// selected package, such as a shared dependency's, belongs to the package seen last.
+struct BrewLineRouter {
+    /// Package name (as Homebrew prints it) → the caller's id for it.
+    private let ids: [String: String]
+    private(set) var current: String?
+
+    init(packages: [(name: String, id: String)], current: String? = nil) {
+        var ids: [String: String] = [:]
+        for package in packages {
+            ids[package.name] = package.id
+            // A tap package such as `mongodb/brew/mongodb-community` is printed by its short name.
+            if let short = package.name.split(separator: "/").last { ids[String(short)] = package.id }
+        }
+        self.ids = ids
+        self.current = current
+    }
+
+    /// The id of the package the line is about, or nil when there is none yet.
+    mutating func route(_ line: String) -> String? {
+        let named = Set(Self.tokens(line).compactMap { ids[$0] })
+        if named.count == 1 { current = named.first }
+        // A line listing several packages, such as "Fetching downloads for: a, b", says nothing about one of them.
+        return named.count > 1 ? nil : current
+    }
+
+    private static let separators = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "():,/"))
+
+    private static func tokens(_ line: String) -> [String] {
+        line.components(separatedBy: separators).flatMap { token -> [String] in
+            guard !token.isEmpty else { return [] }
+            // Bottle files are named `name--version.platform.bottle.tar.gz`.
+            if let range = token.range(of: "--") { return [token, String(token[..<range.lowerBound])] }
+            return [token]
+        }
+    }
+}
+
 /// Removes terminal escape sequences and splits redrawn output into lines.
 enum TerminalText {
     private static let escapes = try! NSRegularExpression(pattern: #"\x1B(\[[0-9;?]*[ -/]*[@-~]|[@-_0-9=>])"#)
@@ -116,7 +157,8 @@ final class StreamingCommand: @unchecked Sendable {
     var wasStopped: Bool { lock.withLock { stopped } }
 
     /// Blocks until the command exits and returns its exit status.
-    func run(_ executable: String, _ arguments: [String], timeout: TimeInterval, onLine: @escaping @Sendable (String) -> Void) -> Int32 {
+    func run(_ executable: String, _ arguments: [String], timeout: TimeInterval,
+             extraEnvironment: [String: String] = [:], onLine: @escaping @Sendable (String) -> Void) -> Int32 {
         // `script` gives the command a terminal; `stty` gives that terminal a width, without which Homebrew hides progress.
         let inner = "stty cols 200 rows 50 2>/dev/null; exec \"$0\" \"$@\""
         process.executableURL = URL(fileURLWithPath: "/usr/bin/script")
@@ -128,6 +170,7 @@ final class StreamingCommand: @unchecked Sendable {
         environment["TERM"] = "xterm-256color"
         // Casks that install a package ask for an administrator password; without this, sudo waits forever on the hidden terminal.
         if let askpass = Self.askpassHelper() { environment["SUDO_ASKPASS"] = askpass }
+        environment.merge(extraEnvironment) { $1 }
         process.environment = environment
         let pipe = Pipe()
         process.standardOutput = pipe

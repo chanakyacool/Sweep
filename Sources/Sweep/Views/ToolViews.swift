@@ -354,7 +354,7 @@ private struct UpdateProgressCard: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     if updating { ProgressView().controlSize(.small) }
-                    Text(updating ? (model.stopping ? "Stopping…" : "Updating \(min(model.finishedCount + 1, model.queue.count)) of \(model.queue.count)")
+                    Text(updating ? (model.stopping ? "Stopping…" : model.activity ?? "Updating \(model.runningCount) at once · \(model.finishedCount) of \(model.queue.count) done")
                                   : "Update finished")
                         .font(.system(size: 15, weight: .semibold, design: .rounded))
                     Spacer()
@@ -367,7 +367,7 @@ private struct UpdateProgressCard: View {
                 }
                 UsageBar(fraction: model.overallFraction, accent: style.accent, height: 8)
                 if updating {
-                    Text("You can keep scrolling while this runs. Large apps can take several minutes.")
+                    Text("Packages update in parallel, then Homebrew's cache is cleaned up. You can keep scrolling while this runs.")
                         .font(.caption).foregroundStyle(.white.opacity(0.45))
                 }
             }
