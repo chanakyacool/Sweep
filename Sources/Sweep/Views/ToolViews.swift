@@ -362,7 +362,7 @@ private struct UpdateProgressCard: View {
                         .font(.system(size: 15, weight: .semibold, design: .rounded).monospacedDigit())
                         .foregroundStyle(style.accent.gradient)
                     if updating {
-                        Button("Stop", action: model.stop).buttonStyle(.glass).disabled(model.stopping)
+                        Button("Stop All", action: model.stop).buttonStyle(.glass).disabled(model.stopping)
                     }
                 }
                 UsageBar(fraction: model.overallFraction, accent: style.accent, height: 8)
@@ -393,6 +393,15 @@ private struct UpdateProgressCard: View {
                     Spacer(minLength: 8)
                     Text(label(progress)).font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
                         .foregroundStyle(progress.state == .failed ? Theme.critical : .white.opacity(0.7))
+                    if model.canStop(item.id) {
+                        Button { model.stop(item: item.id) } label: {
+                            Image(systemName: "stop.circle.fill").font(.system(size: 15))
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.white.opacity(0.55))
+                        .help(item.kind == .formula && !item.identifier.contains("/") ? "Stop updating \(item.name). Other command-line tools restart without it."
+                                                    : "Stop updating \(item.name)")
+                    }
                 }
                 if progress.state == .running {
                     if item.kind == .appStore {

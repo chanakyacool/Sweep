@@ -302,6 +302,10 @@ final class UpdaterModel: ObservableObject {
     @Published private(set) var activity: String?
 
     private var running: [StreamingCommand] = []
+    /// The command upgrading each item; the items of one batch share it.
+    private var runners: [String: StreamingCommand] = [:]
+    /// Items the person stopped one by one.
+    private var stoppedItems: Set<String> = []
     private var stopRequested = false
     private var transcript: [String] = []
 
@@ -350,6 +354,25 @@ final class UpdaterModel: ObservableObject {
         running.forEach { $0.stop() }
     }
 
+    /// Whether one item can still be stopped on its own: waiting, or running and not yet installed.
+    func canStop(_ id: String) -> Bool {
+        guard phase == .updating, !stopRequested, !stoppedItems.contains(id), let p = progress[id] else { return false }
+        return p.state == .queued || (p.state == .running && p.status != "Installed")
+    }
+
+    /// Stops one item. A waiting item is skipped. A running one is stopped; when it shares a `brew upgrade` with other
+    /// formulae, that command is stopped and started again for the others that are not installed yet.
+    func stop(item id: String) {
+        guard canStop(id), let p = progress[id] else { return }
+        stoppedItems.insert(id)
+        if p.state == .queued {
+            progress[id] = UpdateProgress(state: .skipped, fraction: 0, status: "Stopped")
+        } else {
+            progress[id] = UpdateProgress(state: .skipped, fraction: p.fraction, status: "Stopping…")
+            runners[id]?.stop()
+        }
+    }
+
     /// Upgrades the selected items in parallel, checks what really changed, retries failures once, then cleans up Homebrew.
     ///
     /// All formulae go to one `brew upgrade`, so Homebrew resolves shared dependencies (the `aws-c-*` libraries behind
@@ -362,6 +385,8 @@ final class UpdaterModel: ObservableObject {
         log = nil
         activity = nil
         transcript = []
+        stoppedItems = []
+        runners = [:]
         stopRequested = false
         stopping = false
         // Apps first, then command-line tools, then the App Store, matching the order on screen.
@@ -373,11 +398,17 @@ final class UpdaterModel: ObservableObject {
             let formulae = queue.filter { $0.kind == .formula }
             let casks = queue.filter { $0.kind == .cask }
             let apps = queue.filter { $0.kind == .appStore }
+            // Homebrew installs a batch only once every download in it is done. Formulae from other taps (`owner/tap/name`)
+            // often download slowly from their own servers, so each runs on its own and cannot hold up the rest.
+            let tapFormulae = formulae.filter { $0.identifier.contains("/") }
+            let coreFormulae = formulae.filter { !$0.identifier.contains("/") }
 
-            async let formulaResults = upgradeTogether(formulae)
+            async let formulaResults = upgradeTogether(coreFormulae)
+            async let tapResults = upgradeEach(tapFormulae, concurrency: Self.caskConcurrency)
             async let caskResults = upgradeEach(casks, concurrency: Self.caskConcurrency)
             async let appResults = upgradeEach(apps, concurrency: 1)
-            var results = await formulaResults.merging(caskResults) { $1 }.merging(appResults) { $1 }
+            var results = await formulaResults.merging(tapResults) { $1 }
+                .merging(caskResults) { $1 }.merging(appResults) { $1 }
 
             // Exit codes are not the whole story: a batch fails if one package does, and a package can already have been
             // upgraded as another one's dependency. Ask Homebrew what is still outdated instead.
@@ -387,7 +418,8 @@ final class UpdaterModel: ObservableObject {
                 var outdated = await Task.detached { UpdateCatalog.outdatedHomebrewIDs() }.value
                 settle(brewItems, results: results, outdated: outdated)
 
-                let retry = brewItems.filter { progress[$0.id]?.state == .failed && !results[$0.id, default: .init()].stopped }
+                let retry = brewItems.filter { progress[$0.id]?.state == .failed && !results[$0.id, default: .init()].stopped
+                                                && !stoppedItems.contains($0.id) }
                 if !retry.isEmpty, !stopRequested {
                     activity = "Retrying \(retry.count) package\(retry.count == 1 ? "" : "s") one at a time…"
                     for item in retry where !stopRequested {
@@ -412,7 +444,10 @@ final class UpdaterModel: ObservableObject {
 
             activity = nil
             log = transcript.joined(separator: "\n")
-            lastSucceeded = queue.allSatisfy { progress[$0.id]?.state == .done }
+            // Packages stopped one by one were the person's choice, not a failure.
+            lastSucceeded = !stopRequested && queue.allSatisfy {
+                progress[$0.id]?.state == .done || (stoppedItems.contains($0.id) && progress[$0.id]?.state == .skipped)
+            }
             stopping = false
             phase = .ready
             refreshAfterUpdate()
@@ -432,8 +467,17 @@ final class UpdaterModel: ObservableObject {
         guard let first = items.first, let command = UpdateCatalog.upgradeCommand(for: first) else {
             return missingTool(items)
         }
-        let arguments = command.arguments.dropLast() + items.map(\.identifier)
-        return await run(items, tool: command.tool, arguments: Array(arguments), title: "brew upgrade (\(items.count) formulae)")
+        var results: [String: RunResult] = [:]
+        var remaining = items.filter { !stoppedItems.contains($0.id) }
+        while !remaining.isEmpty, !stopRequested {
+            let arguments = command.arguments.dropLast() + remaining.map(\.identifier)
+            results.merge(await run(remaining, tool: command.tool, arguments: Array(arguments),
+                                    title: "brew upgrade (\(remaining.count) formulae)")) { $1 }
+            // Stopping one formula stopped the whole command: start it again for the rest that are not installed yet.
+            guard remaining.contains(where: { stoppedItems.contains($0.id) }) else { break }
+            remaining = remaining.filter { !stoppedItems.contains($0.id) && progress[$0.id]?.status != "Installed" }
+        }
+        return results
     }
 
     /// Upgrades the items one per command, up to `concurrency` at a time.
@@ -456,6 +500,7 @@ final class UpdaterModel: ObservableObject {
     }
 
     private func upgradeOne(_ item: UpdateItem) async -> [String: RunResult] {
+        if stoppedItems.contains(item.id) { return [:] }
         guard let command = UpdateCatalog.upgradeCommand(for: item) else { return missingTool([item]) }
         return await run([item], tool: command.tool, arguments: command.arguments, title: item.name)
     }
@@ -470,7 +515,9 @@ final class UpdaterModel: ObservableObject {
     /// Runs one command for one or more items, sending each line's progress to the item it is about.
     private func run(_ items: [UpdateItem], tool: String, arguments: [String], title: String) async -> [String: RunResult] {
         if stopRequested { return [:] }
-        for item in items { progress[item.id] = UpdateProgress(state: .running, fraction: 0, status: "Starting…") }
+        for item in items {
+            progress[item.id] = UpdateProgress(state: .running, fraction: 0, status: "Starting…")
+        }
 
         final class State: @unchecked Sendable {
             let lock = NSLock()
@@ -484,7 +531,7 @@ final class UpdaterModel: ObservableObject {
                                                  current: items.count == 1 ? items[0].id : nil))
         let showsPercent = Set(items.filter { $0.kind != .appStore }.map(\.id))   // mas prints no sizes
 
-        let (status, stopped, lines) = await stream(tool, arguments) { line in
+        let (status, _, lines) = await stream(tool, arguments, for: items.map(\.id)) { line in
             let update: (String, UpdateProgress)? = state.lock.withLock {
                 guard let id = state.router.route(line) else { return nil }
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -516,7 +563,8 @@ final class UpdaterModel: ObservableObject {
         for item in items {
             // Without an "Error:" line, Homebrew's last words are the best explanation, such as a question it could not ask.
             let lastWords = lines.last { !$0.hasPrefix("^D") && !$0.hasPrefix("──") }
-            results[item.id] = RunResult(status: status, stopped: stopped || stopRequested,
+            // A command stopped for another item of its batch does not count as stopped for this one; it runs again.
+            results[item.id] = RunResult(status: status, stopped: stopRequested || stoppedItems.contains(item.id),
                                          error: errors[item.id] ?? (status == 0 ? nil : lastWords))
             // Single-command results are final now; a batch waits for `settle` to ask Homebrew.
             if items.count == 1 { settle([item], results: results, outdated: nil) }
@@ -525,9 +573,12 @@ final class UpdaterModel: ObservableObject {
     }
 
     /// Runs a command off the main thread and returns its exit status, whether it was stopped, and a readable transcript.
-    private func stream(_ tool: String, _ arguments: [String], onLine: @escaping @Sendable (String) -> Void) async -> (Int32, Bool, [String]) {
+    private func stream(_ tool: String, _ arguments: [String], for ids: [String] = [],
+                        onLine: @escaping @Sendable (String) -> Void) async -> (Int32, Bool, [String]) {
         let runner = StreamingCommand()
         running.append(runner)
+        for id in ids { runners[id] = runner }
+        defer { for id in ids where runners[id] === runner { runners[id] = nil } }
         if stopRequested { runner.stop() }
         final class Lines: @unchecked Sendable {
             let lock = NSLock()
@@ -557,7 +608,8 @@ final class UpdaterModel: ObservableObject {
             guard let result = results[item.id] else { continue }
             let fraction = progress[item.id]?.fraction ?? 0
             let updated = outdated.map { !$0.contains(item.id) } ?? (result.status == 0)
-            if updated && !result.stopped {
+            // Updated wins over stopped: a stopped package may still have been upgraded as another one's dependency.
+            if updated {
                 progress[item.id] = UpdateProgress(state: .done, fraction: 1, status: "Updated to \(item.latest)")
             } else if result.stopped {
                 progress[item.id] = UpdateProgress(state: .skipped, fraction: fraction, status: "Stopped")
