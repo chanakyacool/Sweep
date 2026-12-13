@@ -289,11 +289,8 @@ struct UpdaterView: View {
             case .ready, .updating:
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
-                        if model.phase == .updating {
-                            HStack(spacing: 10) {
-                                ProgressView().controlSize(.small)
-                                Text("Updating… large apps can take several minutes.").font(.callout)
-                            }
+                        if !model.queue.isEmpty {
+                            UpdateProgressCard(model: model)
                         }
                         ForEach(model.notes, id: \.self) { note in
                             Label(note, systemImage: "info.circle").font(.callout).foregroundStyle(.white.opacity(0.6))
@@ -341,8 +338,100 @@ struct UpdaterView: View {
                     }
                     .padding(26)
                 }
-                .disabled(model.phase == .updating)
             }
         }
     }
 }
+
+/// Live progress of an update: the whole batch, then each package with its own percentage.
+private struct UpdateProgressCard: View {
+    @ObservedObject var model: UpdaterModel
+    @Environment(\.sectionStyle) private var style
+
+    var body: some View {
+        let updating = model.phase == .updating
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    if updating { ProgressView().controlSize(.small) }
+                    Text(updating ? (model.stopping ? "Stopping…" : "Updating \(min(model.finishedCount + 1, model.queue.count)) of \(model.queue.count)")
+                                  : "Update finished")
+                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    Spacer()
+                    Text(percent(model.overallFraction))
+                        .font(.system(size: 15, weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(style.accent.gradient)
+                    if updating {
+                        Button("Stop", action: model.stop).buttonStyle(.glass).disabled(model.stopping)
+                    }
+                }
+                UsageBar(fraction: model.overallFraction, accent: style.accent, height: 8)
+                if updating {
+                    Text("You can keep scrolling while this runs. Large apps can take several minutes.")
+                        .font(.caption).foregroundStyle(.white.opacity(0.45))
+                }
+            }
+            .padding(16)
+            Hairline()
+            VStack(spacing: 0) {
+                ForEach(model.queue) { item in
+                    row(item, model.progress[item.id] ?? UpdateProgress())
+                }
+            }
+            .padding(6)
+        }
+        .card(padding: 0)
+    }
+
+    private func row(_ item: UpdateItem, _ progress: UpdateProgress) -> some View {
+        HStack(spacing: 12) {
+            icon(progress.state).frame(width: 18)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(item.name).lineLimit(1).truncationMode(.middle)
+                    Text("\(item.installed) → \(item.latest)").font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.4)).lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(label(progress)).font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(progress.state == .failed ? Theme.critical : .white.opacity(0.7))
+                }
+                if progress.state == .running {
+                    if item.kind == .appStore {
+                        ProgressView().progressViewStyle(.linear).tint(style.accent.start)
+                    } else {
+                        UsageBar(fraction: progress.fraction, accent: style.accent, height: 5)
+                    }
+                }
+                if progress.state != .queued {
+                    Text(progress.status).font(.caption).foregroundStyle(.white.opacity(0.45)).lineLimit(1).truncationMode(.middle)
+                }
+            }
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+    }
+
+    @ViewBuilder private func icon(_ state: UpdateProgress.State) -> some View {
+        switch state {
+        case .queued: Image(systemName: "clock").foregroundStyle(.white.opacity(0.35))
+        case .running: ProgressView().controlSize(.mini)
+        case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.positive)
+        case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.critical)
+        case .skipped: Image(systemName: "minus.circle").foregroundStyle(.white.opacity(0.35))
+        }
+    }
+
+    private func label(_ progress: UpdateProgress) -> String {
+        switch progress.state {
+        case .queued: "Waiting"
+        case .running: percent(progress.fraction)
+        case .done: "100%"
+        case .failed: "Failed"
+        case .skipped: "Skipped"
+        }
+    }
+
+    private func percent(_ fraction: Double) -> String {
+        "\(Int((fraction * 100).rounded(.down)))%"
+    }
+}
+

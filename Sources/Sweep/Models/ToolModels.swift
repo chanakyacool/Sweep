@@ -255,25 +255,22 @@ enum UpdateCatalog {
         }
     }
 
-    /// Upgrades the given items and returns the combined tool output.
-    static func upgrade(_ items: [UpdateItem]) -> Shell.Output {
-        var log: [String] = []
-        var failed = false
-        func run(_ tool: String, _ arguments: [String]) {
-            let output = Shell.run(tool, arguments, timeout: 1_800)
-            log.append(output.text)
-            if !output.ok { failed = true }
+    /// The command that upgrades one item, or nil when its tool is missing.
+    static func upgradeCommand(for item: UpdateItem) -> (tool: String, arguments: [String])? {
+        switch item.kind {
+        case .formula: Shell.which("brew").map { ($0, ["upgrade", "--formula", item.identifier]) }
+        case .cask: Shell.which("brew").map { ($0, ["upgrade", "--cask", item.identifier]) }
+        case .appStore: Shell.which("mas").map { ($0, ["upgrade", item.identifier]) }
         }
-        let formulae = items.filter { $0.kind == .formula }.map(\.identifier)
-        let casks = items.filter { $0.kind == .cask }.map(\.identifier)
-        let store = items.filter { $0.kind == .appStore }.map(\.identifier)
-        if let brew = Shell.which("brew") {
-            if !formulae.isEmpty { run(brew, ["upgrade", "--formula"] + formulae) }
-            if !casks.isEmpty { run(brew, ["upgrade", "--cask"] + casks) }
-        }
-        if let mas = Shell.which("mas"), !store.isEmpty { run(mas, ["upgrade"] + store) }
-        return Shell.Output(status: failed ? 1 : 0, text: log.joined(separator: "\n"))
     }
+}
+
+/// Where one item stands while an update runs.
+struct UpdateProgress: Equatable, Sendable {
+    enum State: Sendable { case queued, running, done, failed, skipped }
+    var state: State = .queued
+    var fraction: Double = 0
+    var status = "Waiting"
 }
 
 @MainActor
@@ -285,12 +282,36 @@ final class UpdaterModel: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var log: String?
     @Published private(set) var lastSucceeded: Bool?
+    /// Progress of the items in the running (or last) update, by item id.
+    @Published private(set) var progress: [String: UpdateProgress] = [:]
+    @Published private(set) var queue: [UpdateItem] = []
+    @Published private(set) var stopping = false
+
+    private var current: StreamingCommand?
+    private var stopRequested = false
 
     var selected: [UpdateItem] { items.filter(\.selected) }
+
+    /// Share of the whole update that is finished, from 0 to 1.
+    var overallFraction: Double {
+        guard !queue.isEmpty else { return 0 }
+        let sum = queue.reduce(0.0) { total, item in
+            let p = progress[item.id] ?? UpdateProgress()
+            return total + (p.state == .queued ? 0 : p.state == .running ? p.fraction : 1)
+        }
+        return sum / Double(queue.count)
+    }
+
+    var finishedCount: Int {
+        queue.filter { [.done, .failed, .skipped].contains(progress[$0.id]?.state ?? .queued) }.count
+    }
 
     func check() {
         guard phase != .checking, phase != .updating else { return }
         phase = .checking
+        queue = []
+        progress = [:]
+        log = nil
         Task {
             let result = await Task.detached(priority: .userInitiated) { UpdateCatalog.check() }.value
             items = result.items
@@ -300,7 +321,16 @@ final class UpdaterModel: ObservableObject {
     }
 
     func setSelected(_ selected: Bool, item id: String) {
+        guard phase != .updating else { return }
         if let index = items.firstIndex(where: { $0.id == id }) { items[index].selected = selected }
+    }
+
+    /// Stops the package being upgraded and skips the rest.
+    func stop() {
+        guard phase == .updating else { return }
+        stopRequested = true
+        stopping = true
+        current?.stop()
     }
 
     func updateSelected() {
@@ -308,12 +338,95 @@ final class UpdaterModel: ObservableObject {
         guard phase == .ready, !chosen.isEmpty else { return }
         phase = .updating
         log = nil
+        stopRequested = false
+        stopping = false
+        // Apps first, then command-line tools, then the App Store, matching the order on screen.
+        let order: [UpdateItem.Kind] = [.cask, .formula, .appStore]
+        queue = chosen.sorted { order.firstIndex(of: $0.kind)! < order.firstIndex(of: $1.kind)! }
+        progress = Dictionary(uniqueKeysWithValues: queue.map { ($0.id, UpdateProgress()) })
+
         Task {
-            let output = await Task.detached(priority: .userInitiated) { UpdateCatalog.upgrade(chosen) }.value
-            log = output.text
-            lastSucceeded = output.ok
+            var transcript: [String] = []
+            var failures = 0
+            for item in queue {
+                if stopRequested {
+                    progress[item.id] = UpdateProgress(state: .skipped, fraction: 0, status: "Skipped")
+                    continue
+                }
+                guard let command = UpdateCatalog.upgradeCommand(for: item) else {
+                    progress[item.id] = UpdateProgress(state: .failed, fraction: 0, status: "The tool to update it is not installed")
+                    failures += 1
+                    continue
+                }
+                progress[item.id] = UpdateProgress(state: .running, fraction: 0, status: "Starting…")
+                let runner = StreamingCommand()
+                current = runner
+                let (status, lines) = await Self.run(runner, command, item: item) { update in
+                    // A late report must not overwrite the final state.
+                    guard self.progress[item.id]?.state == .running else { return }
+                    self.progress[item.id] = update
+                }
+                current = nil
+                transcript.append("── \(item.name) ──")
+                transcript.append(contentsOf: lines)
+                if runner.wasStopped || stopRequested {
+                    progress[item.id] = UpdateProgress(state: .skipped, fraction: progress[item.id]?.fraction ?? 0, status: "Stopped")
+                    failures += 1
+                } else if status == 0 {
+                    progress[item.id] = UpdateProgress(state: .done, fraction: 1, status: "Updated to \(item.latest)")
+                } else {
+                    let reason = lines.last(where: { $0.hasPrefix("Error") }) ?? "Failed (exit code \(status))"
+                    progress[item.id] = UpdateProgress(state: .failed, fraction: progress[item.id]?.fraction ?? 0, status: reason)
+                    failures += 1
+                }
+            }
+            log = transcript.joined(separator: "\n")
+            lastSucceeded = failures == 0
+            stopping = false
             phase = .ready
-            check()
+            refreshAfterUpdate()
+        }
+    }
+
+    /// Runs one upgrade off the main thread, reporting progress at most about ten times a second.
+    private static func run(_ runner: StreamingCommand, _ command: (tool: String, arguments: [String]), item: UpdateItem,
+                            report: @escaping @MainActor (UpdateProgress) -> Void) async -> (Int32, [String]) {
+        await Task.detached(priority: .userInitiated) {
+            final class State: @unchecked Sendable {
+                let lock = NSLock()
+                var parser = BrewProgressParser()
+                var lines: [String] = []
+                var lastReport = Date.distantPast
+            }
+            let state = State()
+            let isMas = item.kind == .appStore
+            let status = runner.run(command.tool, command.arguments, timeout: 3_600) { line in
+                let update: UpdateProgress? = state.lock.withLock {
+                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    // Keep the transcript readable: skip spinner redraws and repeats.
+                    if !trimmed.isEmpty, let first = trimmed.unicodeScalars.first, !(0x2800...0x28FF).contains(first.value),
+                       trimmed != state.lines.last {
+                        state.lines.append(trimmed)
+                    }
+                    guard state.parser.consume(line), Date().timeIntervalSince(state.lastReport) > 0.1 else { return nil }
+                    state.lastReport = Date()
+                    // mas prints no sizes, so its status line is shown without a percentage.
+                    return UpdateProgress(state: .running, fraction: isMas ? 0 : state.parser.fraction, status: state.parser.status)
+                }
+                if let update { Task { @MainActor in report(update) } }
+            }
+            return (status, state.lock.withLock { state.lines })
+        }.value
+    }
+
+    /// Re-checks without hiding the results of the update that just finished.
+    private func refreshAfterUpdate() {
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { UpdateCatalog.check() }.value
+            guard phase == .ready else { return }
+            let finished = Set(queue.filter { progress[$0.id]?.state == .done }.map(\.id))
+            items = result.items.filter { !finished.contains($0.id) }
+            notes = result.notes
         }
     }
 }
