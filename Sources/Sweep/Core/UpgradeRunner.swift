@@ -167,6 +167,8 @@ final class StreamingCommand: @unchecked Sendable {
         environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
         environment["HOMEBREW_NO_AUTO_UPDATE"] = "1"      // the check already refreshed Homebrew
         environment["HOMEBREW_NO_ENV_HINTS"] = "1"
+        // On a terminal Homebrew asks "Do you want to proceed with the upgrade? [y/n]"; nobody can answer, so it exits 1.
+        environment["HOMEBREW_NO_ASK"] = "1"
         environment["TERM"] = "xterm-256color"
         // Casks that install a package ask for an administrator password; without this, sudo waits forever on the hidden terminal.
         if let askpass = Self.askpassHelper() { environment["SUDO_ASKPASS"] = askpass }

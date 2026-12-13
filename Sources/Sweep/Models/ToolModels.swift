@@ -514,7 +514,10 @@ final class UpdaterModel: ObservableObject {
         let errors = state.lock.withLock { state.errors }
         var results: [String: RunResult] = [:]
         for item in items {
-            results[item.id] = RunResult(status: status, stopped: stopped || stopRequested, error: errors[item.id])
+            // Without an "Error:" line, Homebrew's last words are the best explanation, such as a question it could not ask.
+            let lastWords = lines.last { !$0.hasPrefix("^D") && !$0.hasPrefix("──") }
+            results[item.id] = RunResult(status: status, stopped: stopped || stopRequested,
+                                         error: errors[item.id] ?? (status == 0 ? nil : lastWords))
             // Single-command results are final now; a batch waits for `settle` to ask Homebrew.
             if items.count == 1 { settle([item], results: results, outdated: nil) }
         }
